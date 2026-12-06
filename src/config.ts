@@ -26,11 +26,17 @@ const credentials = z
 
 const resource = z
   .object({
-    /** Overrides for the generated create body. {{canary}} and {{name}} placeholders are filled in. */
+    /**
+     * Overrides for the generated create body. {{canary}} is the marker the probe looks for; {{name}} is a
+     * different unique value, for fields that are public by design (a title shown in every list).
+     */
     body: template.optional(),
     /** Where a new record's id is found: "response.<path>" or "body.<field>". Default: response.id, then body.id. */
     id: z.string().optional(),
-    /** "self" means each identity's own account is its canary record, with this template as its id. */
+    /**
+     * Each identity's own account is its record, with this template as its id ("{{username}}"). Writes to
+     * it run only when both accounts are created by the run (signup: true).
+     */
     self: z.string().optional(),
     /** Don't probe this resource, with the reason (shown in the report). */
     skip: z.string().optional(),

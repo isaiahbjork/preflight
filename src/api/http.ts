@@ -10,7 +10,7 @@ import {
   type JsonSchema,
   type Route,
 } from "./openapi.ts";
-import type { Call, CreateInput, ResourceSpec, Session, TenantTarget } from "./target.ts";
+import type { Call, CreateInput, ResourceSpec, Session, TenantTarget, UpdateResult } from "./target.ts";
 
 export class TargetError extends Error {
   override name = "TargetError";
@@ -37,13 +37,15 @@ export class HttpTarget implements TenantTarget {
 
   resources(): ResourceSpec[] {
     return [...this.api.values()].map((r) => {
-      const skip = this.cfg.resources[r.name]?.skip;
+      const cfg = this.cfg.resources[r.name];
       return {
         name: r.name,
         ...(r.parent ? { parent: r.parent.resource, nested: true } : this.parentFromBody(r)),
+        ...(cfg?.self ? { self: true } : {}),
         ops: operations(r),
         extraReads: r.extraReads.map((x) => `${x.method} ${x.path}`),
-        ...(skip ? { skip } : {}),
+        updates: [r.routes.update, ...r.extraWrites].filter((x) => !!x).map((x) => `${x.method} ${x.path}`),
+        ...(cfg?.skip ? { skip: cfg.skip } : {}),
       };
     });
   }
@@ -71,7 +73,6 @@ export class HttpTarget implements TenantTarget {
       this.cfg.auth.login.request,
       {},
       fill(this.cfg.auth.login.body, vars),
-      label,
     );
     const token = pick(login.body, this.cfg.auth.login.token);
     if (!login.ok || typeof token !== "string") {
@@ -79,7 +80,18 @@ export class HttpTarget implements TenantTarget {
         `login for identity ${label} failed (${login.status}); expected a token at "${this.cfg.auth.login.token}"`,
       );
     }
-    const session: Session = { label, tenant: creds.tenant, credentials: { headers: this.headers(token) } };
+    const session: Session = {
+      label,
+      tenant: creds.tenant,
+      credentials: { headers: this.headers(token) },
+      secrets: [
+        token,
+        ...Object.entries(vars)
+          .filter(([k]) => SECRET_FIELD.test(k))
+          .map(([, v]) => v),
+      ],
+      created: creds.signup,
+    };
     if (!session.tenant && this.cfg.auth.me) {
       const me = await this.send(session, this.cfg.auth.me.request, {});
       const tenant = pick(me.body, this.cfg.auth.me.tenant);
@@ -88,14 +100,39 @@ export class HttpTarget implements TenantTarget {
     return session;
   }
 
+  async canSignIn(label: string, overrides: Record<string, string>): Promise<boolean> {
+    const creds = this.cfg.identities[label as keyof ApiConfig["identities"]];
+    if (!creds) return false;
+    const { login } = this.cfg.auth;
+    const call = await this.send(null, login.request, {}, fill(login.body, { ...creds.login, ...overrides }));
+    return call.ok && typeof pick(call.body, login.token) === "string";
+  }
+
+  selfId(session: Session, resource: string): string | undefined {
+    const template = this.cfg.resources[resource]?.self;
+    const creds = this.cfg.identities[session.label as keyof ApiConfig["identities"]];
+    if (!template || !creds) return undefined;
+    return template.replace(/\{\{(\w+)\}\}/g, (_, k: string) => creds.login[k] ?? "");
+  }
+
   async create(as: Session | null, resource: string, input: CreateInput) {
     const r = this.resource(resource);
     const route = r.routes.create!;
     const params = r.parent ? { [r.parent.param]: input.parents[r.parent.resource] ?? "" } : {};
-    const call = await this.send(as, route, params, this.createBody(r, route, input));
+    const body = this.createBody(r, route, input);
+    const call = await this.send(as, route, params, body);
+    // "body.book_title": the id is a field the request set, for APIs that answer with a bare "created".
     const idPath = this.cfg.resources[resource]?.id;
-    const id = idPath ? pick(call.body, idPath) : (pick(call.body, "id") ?? pick(call.body, "data.id"));
-    return { call, id: call.ok && id !== undefined && id !== null ? String(id) : undefined };
+    const id = idPath?.startsWith("body.")
+      ? pick(body, idPath.slice(5))
+      : idPath
+        ? pick(call.body, idPath)
+        : (pick(call.body, "id") ?? pick(call.body, "data.id"));
+    return {
+      call,
+      id: call.ok && id !== undefined && id !== null ? String(id) : undefined,
+      marked: JSON.stringify(body).includes(input.marker),
+    };
   }
 
   read(as: Session | null, resource: string, id: string, route?: string): Promise<Call> {
@@ -111,17 +148,33 @@ export class HttpTarget implements TenantTarget {
     return this.send(as, r.routes.list!, params);
   }
 
-  update(as: Session | null, resource: string, id: string, marker: string): Promise<Call> {
+  async update(
+    as: Session | null,
+    resource: string,
+    id: string,
+    marker: string,
+    routeLine: string,
+  ): Promise<UpdateResult | undefined> {
     const r = this.resource(resource);
-    const route = r.routes.update!;
-    const field = markerField(route.body) ?? markerField(r.routes.create?.body);
-    if (!field)
-      throw new TargetError(`${resource}: no text field to change in ${route.method} ${route.path}`);
-    const body =
-      route.method === "PUT"
-        ? { ...this.createBody(r, r.routes.create ?? route, { marker, parents: {} }) }
+    const route = [r.routes.update, ...r.extraWrites].find((x) => x && `${x.method} ${x.path}` === routeLine);
+    if (!route) throw new TargetError(`${resource} has no update route ${routeLine}`);
+    const props = Object.entries(route.body?.properties ?? {}).filter(([, s]) => !s.readOnly);
+    const secret = props.find(([k]) => SECRET_FIELD.test(k))?.[0];
+    const text = markerField(route.body);
+    const email = props.find(([k, s]) => s.format === "email" || /email/i.test(k))?.[0];
+    const [field, value, kind]: [string | undefined, string, UpdateResult["kind"]] = text
+      ? [text, marker, "text"]
+      : email
+        ? [email, `${marker}@example.test`, "text"]
+        : [secret, `${marker}-${randomBytes(6).toString("hex")}`, "secret"];
+    if (!field) return undefined;
+    // A full replace (PUT on the record itself) needs the rest of the record too.
+    const base =
+      route === r.routes.update && route.method === "PUT"
+        ? this.createBody(r, r.routes.create ?? route, { marker, parents: {} })
         : {};
-    return this.send(as, route, this.itemParams(r, route, id), { ...body, [field]: marker });
+    const call = await this.send(as, route, this.itemParams(r, route, id), { ...base, [field]: value });
+    return { call, kind, field, value };
   }
 
   remove(as: Session | null, resource: string, id: string): Promise<Call> {
@@ -146,6 +199,8 @@ export class HttpTarget implements TenantTarget {
       label: "new",
       tenant: undefined,
       credentials: { headers: this.headers(token) },
+      secrets: [token, password],
+      created: true,
     };
     return { signup: signupCall, profile: await this.send(session, me.request, {}) };
   }
@@ -177,6 +232,7 @@ export class HttpTarget implements TenantTarget {
     const names = [...this.api.keys()];
     const schema = route.body;
     const body: Record<string, unknown> = {};
+    const filler = `pf-${randomBytes(4).toString("hex")}`;
     const required = new Set(schema?.required ?? []);
     for (const [key, s] of Object.entries(schema?.properties ?? {})) {
       if (s.readOnly || key === this.cfg.tenant_field) continue;
@@ -185,13 +241,12 @@ export class HttpTarget implements TenantTarget {
         if (input.parents[parent]) body[key] = input.parents[parent];
         continue;
       }
-      if (required.has(key)) body[key] = sampleValue(s, input.marker);
+      if (required.has(key)) body[key] = sampleValue(s, input.marker, filler);
     }
     const field = markerField(schema);
     if (field) body[field] = input.marker;
     const override = this.cfg.resources[r.name]?.body;
-    if (override)
-      Object.assign(body, fill(override, { canary: input.marker, marker: input.marker, name: input.marker }));
+    if (override) Object.assign(body, fill(override, { canary: input.marker, name: filler }));
     return { ...body, ...input.extra };
   }
 
@@ -207,7 +262,6 @@ export class HttpTarget implements TenantTarget {
     route: Route | string,
     params: Record<string, string>,
     body?: unknown,
-    loginLabel?: string,
   ): Promise<Call> {
     const [method, template] =
       typeof route === "string" ? (route.split(" ") as [string, string]) : [route.method, route.path];
@@ -247,7 +301,7 @@ export class HttpTarget implements TenantTarget {
     } catch {
       // Not JSON; keep the text.
     }
-    const shownBody = loginLabel || isAuthRoute ? redact(body) : body;
+    const shownBody = redact(body);
     return {
       route: `${method} ${template}`,
       status: res.status,
@@ -281,7 +335,11 @@ export function markerField(schema: JsonSchema | undefined): string | undefined 
   return (preferred ?? props.find(([k]) => !/(_id|Id|email|url|password|token)$/.test(k)))?.[0];
 }
 
-function sampleValue(s: JsonSchema, marker: string): unknown {
+/** Field names whose values are credentials: never shown, and set only to confirm a password change. */
+const SECRET_FIELD = /pass(word)?|secret|token|api_?key/i;
+
+/** A value for a required field: an email or text field carries the marker only if it's the marker field. */
+function sampleValue(s: JsonSchema, marker: string, filler: string): unknown {
   if (s.example !== undefined) return s.example;
   if (s.default !== undefined) return s.default;
   if (s.enum?.length) return s.enum[0];
@@ -291,7 +349,7 @@ function sampleValue(s: JsonSchema, marker: string): unknown {
       if (s.format === "date") return new Date().toISOString().slice(0, 10);
       if (s.format === "date-time") return new Date().toISOString();
       if (s.format === "uuid") return randomUUID();
-      return marker;
+      return filler;
     case "integer":
     case "number":
       return Math.max(s.minimum ?? 1, 1);
@@ -302,7 +360,7 @@ function sampleValue(s: JsonSchema, marker: string): unknown {
     case "object":
       return {};
     default:
-      return marker;
+      return filler;
   }
 }
 
@@ -337,7 +395,5 @@ export function fill(
 /** Login and sign-up bodies are shown with passwords and secrets blanked. */
 function redact(body: unknown): unknown {
   if (!body || typeof body !== "object") return body;
-  return Object.fromEntries(
-    Object.entries(body).map(([k, v]) => [k, /pass|secret|token|key/i.test(k) ? "********" : v]),
-  );
+  return Object.fromEntries(Object.entries(body).map(([k, v]) => [k, SECRET_FIELD.test(k) ? "********" : v]));
 }
