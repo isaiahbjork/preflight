@@ -2,7 +2,7 @@
 
 Checks that one customer can't see another customer's data, before launch. For Postgres and Supabase databases and the APIs in front of them.
 
-<p align="center"><img src="docs/flow.gif" width="900" alt="A terminal runs preflight db on Rent Ledger: nine findings, five critical. The HTML report opens on the first one, a policy on tickets that lets any member of any org read every ticket; the evidence shows both test users reading the other's rows, and the fix drops that one policy. Back in the terminal, the generated fixes.sql is copied into the migrations and preflight runs again: no findings."></p>
+<p align="center"><img src="docs/flow.gif" width="900" alt="A terminal runs preflight db on a copy of Rent Ledger with the flawed migration in place: nine findings, five critical, each pointing at its line in 0900_rush_week.sql. The HTML report opens on the first one, a policy on tickets that lets any member of any org read every ticket; the evidence shows both test users reading the other's rows, and the fix drops that one policy because another already covers it. Back in the terminal, the generated fixes.sql is copied into the migrations and preflight runs again: no findings."></p>
 
 **[Open the reports](https://isaiahbjork.github.io/preflight/)** (built from this repo on every push; no sign-in) · [Rent Ledger, flawed build](https://isaiahbjork.github.io/preflight/rent-ledger-flawed/) · [VAmPI](https://isaiahbjork.github.io/preflight/vampi-vulnerable/)
 
