@@ -104,3 +104,11 @@ export function applyIgnores(
   }
   return unused;
 }
+
+/** "1 view", "2 views", "1 policy", "1 canary record". Stats keys are written in the plural. */
+export function statLabel(key: string, n: number): string {
+  if (n !== 1) return `${n} ${key}`;
+  const [first, ...rest] = key.split(" ");
+  const one = first!.endsWith("ies") ? first!.slice(0, -3) + "y" : first!.replace(/s$/, "");
+  return `${n} ${[one, ...rest].join(" ")}`;
+}
