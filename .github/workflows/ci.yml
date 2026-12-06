@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: npm test
+      - name: Rent Ledger, both builds (flawed must find all 17, fixed must be clean)
+        run: npm run scan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rent-ledger-reports
+          path: reports/
+
+  vampi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: npm ci
+      - name: Fetch VAmPI at its pinned commit
+        run: ./scripts/vampi-setup.sh
+      - name: VAmPI, vulnerable switch on and off
+        run: npm run vampi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vampi-reports
+          path: reports/
