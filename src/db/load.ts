@@ -6,13 +6,17 @@ import { PGlite, type Extension } from "@electric-sql/pglite";
 /** Extensions PGlite ships, by the name a migration uses in `create extension`. */
 const AVAILABLE: Record<string, () => Promise<Record<string, Extension>>> = {
   pgcrypto: async () => ({ pgcrypto: (await import("@electric-sql/pglite/contrib/pgcrypto")).pgcrypto }),
-  "uuid-ossp": async () => ({ uuid_ossp: (await import("@electric-sql/pglite/contrib/uuid_ossp")).uuid_ossp }),
+  "uuid-ossp": async () => ({
+    uuid_ossp: (await import("@electric-sql/pglite/contrib/uuid_ossp")).uuid_ossp,
+  }),
   citext: async () => ({ citext: (await import("@electric-sql/pglite/contrib/citext")).citext }),
   pg_trgm: async () => ({ pg_trgm: (await import("@electric-sql/pglite/contrib/pg_trgm")).pg_trgm }),
   hstore: async () => ({ hstore: (await import("@electric-sql/pglite/contrib/hstore")).hstore }),
   ltree: async () => ({ ltree: (await import("@electric-sql/pglite/contrib/ltree")).ltree }),
   unaccent: async () => ({ unaccent: (await import("@electric-sql/pglite/contrib/unaccent")).unaccent }),
-  btree_gist: async () => ({ btree_gist: (await import("@electric-sql/pglite/contrib/btree_gist")).btree_gist }),
+  btree_gist: async () => ({
+    btree_gist: (await import("@electric-sql/pglite/contrib/btree_gist")).btree_gist,
+  }),
   btree_gin: async () => ({ btree_gin: (await import("@electric-sql/pglite/contrib/btree_gin")).btree_gin }),
   moddatetime: async () => ({
     moddatetime: (await import("@electric-sql/pglite/contrib/moddatetime")).moddatetime,
@@ -60,7 +64,9 @@ export function readSqlFolders(dirs: string[], baseDir: string): SqlFile[] {
     if (!statSync(abs, { throwIfNoEntry: false })?.isDirectory()) {
       throw new MigrationError("migrations folder not found", relative(baseDir, abs) || abs, undefined);
     }
-    for (const name of readdirSync(abs).filter((n) => n.endsWith(".sql")).sort()) {
+    for (const name of readdirSync(abs)
+      .filter((n) => n.endsWith(".sql"))
+      .sort()) {
       const path = join(abs, name);
       files.push({ path, rel: relative(baseDir, path), sql: readFileSync(path, "utf8") });
     }
@@ -79,7 +85,13 @@ export async function loadDatabase(opts: {
 }): Promise<LoadedDatabase> {
   const files = readSqlFolders(opts.migrations, opts.baseDir);
   const seed = opts.seed
-    ? [{ path: join(opts.baseDir, opts.seed), rel: opts.seed, sql: readFileSync(join(opts.baseDir, opts.seed), "utf8") }]
+    ? [
+        {
+          path: join(opts.baseDir, opts.seed),
+          rel: opts.seed,
+          sql: readFileSync(join(opts.baseDir, opts.seed), "utf8"),
+        },
+      ]
     : [];
   const notes: string[] = [];
 
@@ -93,7 +105,8 @@ export async function loadDatabase(opts: {
 
   const db = await PGlite.create({ extensions });
   await db.exec(`create schema extensions; set search_path = "$user", public, extensions;`);
-  for (const name of DEFAULT_EXTENSIONS) await db.exec(`create extension if not exists "${name}" with schema extensions;`);
+  for (const name of DEFAULT_EXTENSIONS)
+    await db.exec(`create extension if not exists "${name}" with schema extensions;`);
   await db.exec(readFileSync(fileURLToPath(new URL("./shim.sql", import.meta.url)), "utf8"));
 
   for (const file of [...files, ...seed]) {
@@ -121,7 +134,9 @@ function blankUnsupportedExtensions(file: SqlFile, notes: string[]): string {
   for (const m of maskComments(file.sql).matchAll(CREATE_EXTENSION)) {
     const name = (m[1] ?? m[2] ?? "").toLowerCase();
     if (AVAILABLE[name] || m.index === undefined) continue;
-    notes.push(`${file.rel}: skipped "create extension ${name}" (PGlite doesn't have it); objects that need it are not checked.`);
+    notes.push(
+      `${file.rel}: skipped "create extension ${name}" (PGlite doesn't have it); objects that need it are not checked.`,
+    );
     const end = m.index + m[0].length;
     sql = sql.slice(0, m.index) + sql.slice(m.index, end).replace(/[^\n]/g, " ") + sql.slice(end);
   }

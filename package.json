@@ -1,11 +1,19 @@
 {
   "name": "preflight",
   "version": "0.1.0",
-  "private": true,
-  "type": "module",
+  "description": "Checks that one customer can't see another customer's data, before launch: Postgres and Supabase row-level security in PGlite, and a two-tenant API probe.",
   "license": "MIT",
+  "type": "module",
+  "private": true,
   "engines": {
     "node": ">=22"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
   },
   "dependencies": {
     "@electric-sql/pglite": "0.6.1",
@@ -16,8 +24,10 @@
   },
   "devDependencies": {
     "@types/node": "22.18.12",
+    "prettier": "^3.10.2",
     "tsx": "4.23.15",
     "typescript": "5.9.3",
+    "vite": "^8.4.1",
     "vitest": "5.1.2"
   }
 }

@@ -36,9 +36,11 @@ export interface Finding {
   /** The change that closes it: SQL for database findings, the code rule for API findings. */
   fix: string;
   location?: Location;
+  /** Set when preflight.yml's `ignore` list accepts this finding: the reason given there. */
+  accepted?: string;
 }
 
-export type FindingInput = Omit<Finding, "id" | "severity"> & { severity?: Severity };
+export type FindingInput = Omit<Finding, "id" | "severity" | "accepted"> & { severity?: Severity };
 
 export function finding(input: FindingInput): Finding {
   const id = createHash("sha256").update(`${input.rule}\0${input.target}`).digest("hex").slice(0, 12);
@@ -82,8 +84,23 @@ export function allFindings(report: RunReport): Finding[] {
   return sortFindings(report.results.flatMap((r) => r.findings));
 }
 
+/** Open findings by severity. Accepted ones are left out. */
 export function countBySeverity(findings: Finding[]): Record<Severity, number> {
   const out: Record<Severity, number> = { critical: 0, high: 0, medium: 0, low: 0 };
-  for (const f of findings) out[f.severity] += 1;
+  for (const f of findings) if (!f.accepted) out[f.severity] += 1;
   return out;
+}
+
+/** Marks findings the config's `ignore` list accepts. Returns the ignore entries that matched nothing. */
+export function applyIgnores(
+  findings: Finding[],
+  ignores: { rule: string; target: string; reason: string }[],
+): { rule: string; target: string }[] {
+  const unused = [];
+  for (const ig of ignores) {
+    const hits = findings.filter((f) => f.rule === ig.rule && f.target === ig.target);
+    for (const f of hits) f.accepted = ig.reason;
+    if (hits.length === 0) unused.push({ rule: ig.rule, target: ig.target });
+  }
+  return unused;
 }

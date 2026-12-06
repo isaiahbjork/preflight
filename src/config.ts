@@ -75,7 +75,9 @@ const dbSchema = z
     seed: z.string().optional(),
     schemas: z.array(z.string()).default(["public"]),
     /** Column names that hold the tenant on a row. Child tables are traced to one through foreign keys. */
-    tenant_columns: z.array(z.string()).default(["org_id", "organization_id", "tenant_id", "workspace_id", "team_id", "account_id"]),
+    tenant_columns: z
+      .array(z.string())
+      .default(["org_id", "organization_id", "tenant_id", "workspace_id", "team_id", "account_id"]),
     /** Two users from the seed, in different tenants. Without them only the catalog checks run. */
     users: z.object({ a: dbUser, b: dbUser }).strict().optional(),
   })
@@ -91,12 +93,23 @@ const safetySchema = z
   })
   .strict();
 
+/** A finding someone has looked at and accepted. It stays in the report, marked with the reason. */
+const ignoreSchema = z
+  .object({
+    rule: z.string(),
+    /** The finding's target exactly as the report prints it, e.g. "public.plans" or "storage bucket avatars". */
+    target: z.string(),
+    reason: z.string().min(1, "say why it's accepted"),
+  })
+  .strict();
+
 export const configSchema = z
   .object({
     name: z.string(),
     db: dbSchema.optional(),
     api: apiSchema.optional(),
     safety: safetySchema.default({ allow_hosts: [], max_requests: 800, requests_per_second: 10 }),
+    ignore: z.array(ignoreSchema).default([]),
   })
   .strict();
 
@@ -158,11 +171,15 @@ function deepMerge(base: Record<string, unknown>, over: Record<string, unknown>)
 
 function interpolate(value: unknown, env: NodeJS.ProcessEnv, file: string): unknown {
   if (typeof value === "string") {
-    return value.replace(/\$\{([A-Z0-9_]+)\}/g, (_, name: string) => {
-      const v = env[name];
-      if (v === undefined) throw new ConfigError(`${file} uses \${${name}}, which is not set in the environment`);
-      return v;
-    });
+    return value.replace(
+      /\$\{([A-Z0-9_]+)(?::-([^}]*))?\}/g,
+      (_, name: string, fallback: string | undefined) => {
+        const v = env[name] ?? fallback;
+        if (v === undefined)
+          throw new ConfigError(`${file} uses \${${name}}, which is not set in the environment`);
+        return v;
+      },
+    );
   }
   if (Array.isArray(value)) return value.map((v) => interpolate(v, env, file));
   if (isPlainObject(value)) {
