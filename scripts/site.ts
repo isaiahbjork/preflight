@@ -49,7 +49,13 @@ function summary(report: Saved): string {
   return open === 0 ? "No findings. Every check ran and passed." : `${open} open findings.`;
 }
 
-function meta(title: string, description: string, url: string): string {
+/**
+ * Link-card tags. Apostrophes become typographic ones: an escaped &#39; in og tags shows up as is on some
+ * sites that unfurl links (Upwork among them).
+ */
+function meta(rawTitle: string, rawDescription: string, url: string): string {
+  const title = rawTitle.replace(/'/g, "\u2019");
+  const description = rawDescription.replace(/'/g, "\u2019");
   return [
     `<meta name="description" content="${esc(description)}">`,
     `<meta property="og:type" content="website">`,
