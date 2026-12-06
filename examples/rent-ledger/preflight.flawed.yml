@@ -1,0 +1,6 @@
+# The flawed build: the same app with the changes in db/flaws/ applied on top. expected.yaml lists them.
+extends: preflight.yml
+name: Rent Ledger (flawed build)
+
+db:
+  migrations: [db/migrations, db/flaws]
