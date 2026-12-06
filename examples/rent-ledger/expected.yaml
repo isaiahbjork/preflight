@@ -37,3 +37,35 @@ flaws:
     rule: db/public-bucket
     target: storage bucket lease-files
     note: The lease PDF bucket made public for previews.
+  - id: A1
+    rule: api/cross-tenant-read
+    target: GET /leases/{id}
+    note: The lease route looks the lease up by id alone.
+  - id: A2
+    rule: api/cross-tenant-list
+    target: GET /leases/{leaseId}/payments
+    note: Payments are listed without checking the lease is the caller's.
+  - id: A3
+    rule: api/cross-tenant-write
+    target: PATCH /tickets/{id}
+    note: Ticket updates are matched by id alone.
+  - id: A4
+    rule: api/cross-tenant-delete
+    target: DELETE /properties/{id}
+    note: Property deletes are matched by id alone.
+  - id: A5
+    rule: api/tenant-field-trusted
+    target: POST /leases
+    note: A new lease is filed under the org_id the body sends.
+  - id: A6
+    rule: api/signed-out-read
+    target: GET /payments/{id}/receipt
+    note: The receipt route is registered before the auth middleware.
+  - id: A7
+    rule: api/role-not-enforced
+    target: DELETE /tickets/{id}
+    note: Any member can delete a ticket, viewers included.
+  - id: A8
+    rule: api/privilege-field-accepted
+    target: POST /auth/signup is_staff
+    note: Sign-up copies is_staff from the request body.
