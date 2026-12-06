@@ -40,6 +40,29 @@ describe("Guard", () => {
     expect(() => g.checkWrite("POST", ["c-1", "someone-elses"])).toThrow(GuardError);
   });
 
+  it("refuses a canary id under a parent the run didn't create it under", () => {
+    const g = new Guard(safety());
+    // Task numbers repeat per project: project 7 and task 7 are both canaries, but task 7 lives in project 1.
+    g.addCanary("1", { resource: "projects", values: ["1"] });
+    g.addCanary("7", { resource: "projects", values: ["7"] });
+    g.addCanary("7", { resource: "tasks", values: ["1", "7"] });
+    expect(() => g.checkWrite("DELETE", ["1", "7"], "tasks")).not.toThrow();
+    expect(() => g.checkWrite("DELETE", ["7", "7"], "tasks")).toThrow(/created no record at that path/);
+    expect(() => g.checkWrite("POST", ["7"], "projects")).not.toThrow();
+  });
+
+  it("holds back one request per canary so cleanup can always run", async () => {
+    const g = new Guard(safety({ max_requests: 3 }));
+    const send = async () => "ok";
+    g.reserveForCleanup(2);
+    await g.schedule(send);
+    await expect(g.schedule(send)).rejects.toThrow(/used up .*2 held back to delete the canaries/);
+    g.beginCleanup();
+    await expect(g.schedule(send)).resolves.toBe("ok");
+    await expect(g.schedule(send)).resolves.toBe("ok");
+    await expect(g.schedule(send)).rejects.toThrow(/request budget of 3 used up/);
+  });
+
   it("sends one request at a time, paced, within the budget", async () => {
     let now = 0;
     const waits: number[] = [];

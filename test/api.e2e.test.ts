@@ -83,3 +83,20 @@ for (const build of ["flawed", "fixed"] as const) {
     });
   });
 }
+
+describe("a run that stops early", () => {
+  it("still deletes its canaries, and the error says so", async () => {
+    const server = await startRentLedger({ flawed: false });
+    try {
+      const before = await snapshot(server.db);
+      const { config, dir } = loadConfig(join(example, "preflight.yml"), { RENT_LEDGER_URL: server.url });
+      // Enough to create canaries and start probing, not enough to finish.
+      const run = runApi(config.api!, dir, { ...config.safety, max_requests: 25 });
+      await expect(run).rejects.toThrow(/request budget of 25 used up/);
+      await expect(run).rejects.toThrow(/Every canary record it had created \(\d+\) was deleted/);
+      expect(await snapshot(server.db)).toEqual(before);
+    } finally {
+      await server.stop();
+    }
+  });
+});

@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { main } from "../src/cli.ts";
 
@@ -18,6 +21,12 @@ describe("cli exit codes", () => {
     expect(await exitCode(["scan"])).toBe(2);
     expect(await exitCode(["db", "-c", "nope.yml"])).toBe(2);
     expect(await exitCode(["db", "-c", "examples/rent-ledger/preflight.yml", "--fail-on", "severe"])).toBe(2);
+    // A section the config doesn't have, or a config with neither, is an error, never "no findings".
+    expect(await exitCode(["db", "-c", "test/fixtures/task-board/preflight.yml"])).toBe(2);
+    const dir = mkdtempSync(join(tmpdir(), "preflight-cli-"));
+    writeFileSync(join(dir, "preflight.yml"), "name: Nothing to run\n");
+    expect(await exitCode(["run", "-c", join(dir, "preflight.yml")])).toBe(2);
+    rmSync(dir, { recursive: true, force: true });
   });
 
   it("0 on a clean database, 1 on findings, and --expect gates on the planted list", async () => {
