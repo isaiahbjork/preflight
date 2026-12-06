@@ -108,6 +108,11 @@ export const RULES = {
     severity: "high",
     why: "Signed in with a role that should only read, a create, update or delete succeeded.",
   },
+  "api/credential-exposed": {
+    title: "A route returns another account's password or token",
+    severity: "critical",
+    why: "Signed out or as tenant A, a response contained tenant B's password or session token.",
+  },
   "api/privilege-field-accepted": {
     title: "Sign-up accepts a privilege field from the client",
     severity: "critical",

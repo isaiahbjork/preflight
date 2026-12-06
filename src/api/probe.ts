@@ -19,18 +19,20 @@ export interface TenantProbeOptions {
 interface Canary {
   resource: string;
   id: string;
-  /** Undefined when the record has no text field to carry one; it's then recognised by id. */
+  /** Set when the record carries the marker; it is then recognised by the marker alone. */
   marker: string | undefined;
   owner: Session;
   parents: Record<string, string>;
+  /** An identity's own account (a `self` resource): never deleted in cleanup. */
+  account?: boolean;
   gone?: boolean;
 }
 
 /**
  * The cross-tenant probe. Tenant B creates canary records through its own session; tenant A, a signed-out
  * caller and a read-only member then try to reach them. A finding means foreign data actually came back
- * or a change actually landed, confirmed through the owner's own read. Only canaries are ever written to,
- * and they are deleted at the end.
+ * or a change actually landed, confirmed through the owner's own read (or, for a password, by signing in
+ * with it). Only canaries are ever written to, and they are deleted at the end.
  */
 export async function probeTenants(target: TenantTarget, opts: TenantProbeOptions): Promise<ProbeResult> {
   const run = new Run(target, opts);
@@ -50,6 +52,7 @@ class Run {
   private readonly notes: string[] = [];
   private readonly canaries: Canary[] = [];
   private readonly runId = randomBytes(3).toString("hex");
+  private readonly secrets = new Set<string>();
   private seq = 0;
   private a!: Session;
   private b!: Session;
@@ -62,9 +65,9 @@ class Run {
   }
 
   async all(): Promise<void> {
-    this.a = await this.target.signIn("a");
-    this.b = await this.target.signIn("b");
-    if (this.opts.readonlyMember) this.viewer = await this.target.signIn("a_readonly");
+    this.a = await this.signIn("a");
+    this.b = await this.signIn("b");
+    if (this.opts.readonlyMember) this.viewer = await this.signIn("a_readonly");
     if (this.a.tenant && this.a.tenant === this.b.tenant) {
       throw new Error(
         `identities a and b are both in tenant ${this.a.tenant}; they must be in different tenants`,
@@ -72,14 +75,13 @@ class Run {
     }
 
     this.order = topoSort(this.target.resources());
-    for (const r of this.order) {
-      this.cover(r, r.skip ? { skipped: `skipped by config: ${r.skip}` } : {});
-    }
+    for (const r of this.order) if (r.skip) this.cover(r, { skipped: `skipped by config: ${r.skip}` });
     const active = this.order.filter((r) => !r.skip);
 
-    for (const r of active) await this.createCanaries(r);
+    for (const r of active) await (r.self ? this.accounts(r) : this.createCanaries(r));
     for (const r of active) await this.signedOutReads(r);
     for (const r of active) await this.crossTenantReads(r);
+    await this.sweep(active);
     for (const r of active) await this.tenantField(r);
     for (const r of active) await this.writes(r);
     for (const r of active) if (this.viewer) await this.readonlyWrites(r);
@@ -89,16 +91,22 @@ class Run {
 
   // --- phases ---
 
+  private async signIn(label: string): Promise<Session> {
+    const s = await this.target.signIn(label);
+    for (const secret of s.secrets) if (secret.length >= 6) this.secrets.add(secret);
+    return s;
+  }
+
   private async createCanaries(r: ResourceSpec): Promise<void> {
-    if (!r.ops.create)
-      return this.cover(r, { skipped: "no create route, so no canary record; nothing to probe" });
+    if (!r.ops.create) {
+      return this.cover(r, { skipped: "no create route, so no canary record; its list is still swept" });
+    }
     for (const owner of [this.b, this.a]) {
       const parents = this.parentsOf(r, owner);
       if (r.parent && !parents[r.parent]) {
         return this.cover(r, { skipped: `its parent ${r.parent} has no canary, so none could be created` });
       }
-      const created = await this.createAs(owner, r, parents);
-      if (!created) {
+      if (!(await this.createAs(owner, r, parents))) {
         return this.cover(r, {
           skipped: `tenant ${owner.label.toUpperCase()} could not create one (see notes)`,
         });
@@ -107,121 +115,214 @@ class Run {
     this.cover(r, { check: "canary created by each tenant" });
   }
 
+  /** Accounts are their own records. They are written to only when this run created both of them. */
+  private async accounts(r: ResourceSpec): Promise<void> {
+    if (!this.a.created || !this.b.created) {
+      return this.cover(r, {
+        skipped: "accounts weren't created by this run (signup: false), so they aren't written to",
+      });
+    }
+    for (const owner of [this.b, this.a]) {
+      const id = this.target.selfId(owner, r.name);
+      if (!id) return this.cover(r, { skipped: "no id template for the account (resources.<name>.self)" });
+      this.opts.guard.addCanary(id);
+      this.canaries.push({ resource: r.name, id, marker: undefined, owner, parents: {}, account: true });
+    }
+    this.cover(r, { check: "each account is its own record" });
+  }
+
   private async signedOutReads(r: ResourceSpec): Promise<void> {
     const canary = this.canaryOf(r, this.b);
-    if (!canary) return;
+    if (!canary || canary.account) return;
     if (r.ops.read) await this.tryRead(null, canary, undefined, "api/signed-out-read");
     for (const route of r.extraReads) await this.tryRead(null, canary, route, "api/signed-out-read");
     if (r.ops.list) {
       const call = await this.target.list(null, r.name, canary.parents);
-      if (contains(call, canary))
+      if (contains(call, needle(canary))) {
         this.report("api/signed-out-read", call, null, canary, [this.createdEvidence(canary)]);
+      }
     }
     this.cover(r, { check: "signed-out read" });
   }
 
   private async crossTenantReads(r: ResourceSpec): Promise<void> {
     const canary = this.canaryOf(r, this.b);
-    if (!canary) return;
+    if (!canary || canary.account) return;
     if (r.ops.read) await this.tryRead(this.a, canary, undefined, "api/cross-tenant-read");
     for (const route of r.extraReads) await this.tryRead(this.a, canary, route, "api/cross-tenant-read");
     if (r.ops.list) {
       // A nested list is asked for under B's parent record: /leases/{B's lease}/payments.
       const call = await this.target.list(this.a, r.name, canary.parents);
-      if (contains(call, canary))
+      if (contains(call, needle(canary))) {
         this.report("api/cross-tenant-list", call, this.a, canary, [this.createdEvidence(canary)]);
+      }
     }
     this.cover(r, { check: "read and list as tenant A" });
+  }
+
+  /**
+   * Every top-level list, fetched signed out and as A, searched for tenant B's password or token and for
+   * any of B's canary markers. This is what finds a debug or export route nobody meant to leave open.
+   */
+  private async sweep(active: ResourceSpec[]): Promise<void> {
+    const markers = this.canaries.filter((c) => c.owner === this.b && c.marker);
+    const bSecrets = this.b.secrets.filter((s) => s.length >= 6);
+    for (const r of active) {
+      if (!r.ops.list || r.parent) continue;
+      for (const as of [null, this.a]) {
+        const call = await this.target.list(as, r.name, {});
+        if (!call.ok) continue;
+        const leaked = bSecrets.filter((s) => call.text.includes(s));
+        if (leaked.length > 0) {
+          this.report("api/credential-exposed", call, as, undefined, [
+            {
+              label: `Tenant B's ${leaked.length > 1 ? "password and token" : "credentials"} appear in the response`,
+              received: this.summary(call),
+            },
+          ]);
+        }
+        const hit = markers.find((c) => c.resource !== r.name && contains(call, needle(c)));
+        if (hit) {
+          this.report(as ? "api/cross-tenant-list" : "api/signed-out-read", call, as, hit, [
+            this.createdEvidence(hit),
+          ]);
+        }
+      }
+      this.cover(r, { check: "swept for B's credentials and records" });
+    }
   }
 
   private async tenantField(r: ResourceSpec): Promise<void> {
     const field = this.opts.tenantField;
     // Nested resources take their tenant from the parent in the path, so only top-level ones are tried.
-    if (!field || !r.ops.create || r.nested || !this.b.tenant || !(r.ops.read || r.ops.list)) return;
+    if (!field || !r.ops.create || r.self || r.nested || !this.b.tenant || !(r.ops.read || r.ops.list))
+      return;
     const parents = this.parentsOf(r, this.a);
     if (r.parent && !parents[r.parent]) return;
     const marker = this.marker();
-    const { call, id } = await this.target.create(this.a, r.name, {
+    const { call, id, marked } = await this.target.create(this.a, r.name, {
       marker,
       parents,
       extra: { [field]: this.b.tenant },
     });
     this.cover(r, { check: `create as A with ${field} set to B's tenant` });
     if (!call.ok || !id) return;
-    const canary = this.register(r, id, marker, this.a, parents);
+    const canary = this.register(id, marked ? marker : undefined, r, this.a, parents);
     // Where did it land? B's own list is scoped to B's tenant, so it answers that even when a read route
     // leaks across tenants. Without a list route, B's read is the next best check.
     const seen = r.ops.list
       ? await this.target.list(this.b, r.name, {})
       : await this.target.read(this.b, r.name, id);
-    if (contains(seen, canary)) {
+    if (contains(seen, needle(canary))) {
       canary.owner = this.b;
       this.report("api/tenant-field-trusted", call, this.a, canary, [
-        { label: `As tenant A: create with ${field} = B's tenant`, sent: call.sent, received: summary(call) },
-        { label: "As tenant B: the new record is in B", sent: seen.sent, received: summary(seen, canary) },
+        {
+          label: `As tenant A: create with ${field} = B's tenant`,
+          sent: call.sent,
+          received: this.summary(call),
+        },
+        {
+          label: "As tenant B: the new record is in B",
+          sent: seen.sent,
+          received: this.summary(seen, needle(canary)),
+        },
       ]);
     }
   }
 
   private async writes(r: ResourceSpec): Promise<void> {
     const canary = this.canaryOf(r, this.b);
-    if (!canary || !r.ops.update || !r.ops.read) return;
-    for (const [as, rule] of [
-      [null, "api/signed-out-write"],
-      [this.a, "api/cross-tenant-write"],
-    ] as const) {
-      const marker = this.marker();
-      const call = await this.target.update(as, r.name, canary.id, marker);
-      if (!call.ok) continue;
-      const check = await this.target.read(this.b, r.name, canary.id);
-      if (check.text.includes(marker)) {
-        this.report(rule, call, as, canary, [
-          this.createdEvidence(canary),
-          { label: `${who(as)}: update`, sent: call.sent, received: summary(call) },
-          {
-            label: "As tenant B: B's own read shows the change",
-            sent: check.sent,
-            received: summary(check, { marker }),
-          },
-        ]);
-      } else {
-        this.notes.push(
-          `${call.route} returned ${call.status} to ${who(as).toLowerCase()} but changed nothing B can see.`,
-        );
+    if (!canary || r.updates.length === 0) return;
+    for (const route of r.updates) {
+      for (const [as, rule] of [
+        [null, "api/signed-out-write"],
+        [this.a, "api/cross-tenant-write"],
+      ] as const) {
+        const res = await this.target.update(as, r.name, canary.id, this.marker(), route);
+        if (!res) {
+          this.cover(r, { check: `${route}: no field it can set and confirm` });
+          break;
+        }
+        if (!res.call.ok) continue;
+        if (res.kind === "secret") this.secrets.add(res.value);
+        const proof = await this.confirm(canary, res, r);
+        if (proof) {
+          this.report(rule, res.call, as, canary, [
+            this.createdEvidence(canary),
+            { label: `${who(as)}: ${route}`, sent: res.call.sent, received: this.summary(res.call) },
+            proof,
+          ]);
+        } else {
+          this.notes.push(
+            `${route} returned ${res.call.status} to ${who(as).toLowerCase()} but changed nothing B can see.`,
+          );
+        }
       }
     }
     this.cover(r, { check: "update as tenant A and signed out" });
   }
 
+  /** Confirms a write through the owner: their own read shows the value, or they can sign in with it. */
+  private async confirm(
+    c: Canary,
+    res: NonNullable<Awaited<ReturnType<TenantTarget["update"]>>>,
+    r: ResourceSpec,
+  ): Promise<Evidence | undefined> {
+    if (res.kind === "secret") {
+      const ok = await this.target.canSignIn(c.owner.label, { [res.field]: res.value });
+      return ok
+        ? {
+            label: `Tenant ${c.owner.label.toUpperCase()} can now sign in with the ${res.field} that was set`,
+          }
+        : undefined;
+    }
+    if (!r.ops.read) return undefined;
+    const check = await this.target.read(c.owner, r.name, c.id);
+    return check.text.includes(res.value)
+      ? {
+          label: `As tenant ${c.owner.label.toUpperCase()}: the owner's own read shows the change`,
+          sent: check.sent,
+          received: this.summary(check, { marker: res.value }),
+        }
+      : undefined;
+  }
+
   private async readonlyWrites(r: ResourceSpec): Promise<void> {
     const viewer = this.viewer!;
+    if (r.self) return;
     if (r.ops.create) {
       const parents = this.parentsOf(r, this.a);
       if (!r.parent || parents[r.parent]) {
         const marker = this.marker();
-        const { call, id } = await this.target.create(viewer, r.name, { marker, parents });
+        const { call, id, marked } = await this.target.create(viewer, r.name, { marker, parents });
         if (call.ok) {
-          const canary = id ? this.register(r, id, marker, this.a, parents) : undefined;
+          const canary = id ? this.register(id, marked ? marker : undefined, r, this.a, parents) : undefined;
           this.report("api/role-not-enforced", call, viewer, canary, [
-            { label: "As tenant A's read-only member: create", sent: call.sent, received: summary(call) },
+            {
+              label: "As tenant A's read-only member: create",
+              sent: call.sent,
+              received: this.summary(call),
+            },
           ]);
         }
       }
     }
     const mine = this.canaryOf(r, this.a);
-    if (mine && r.ops.update && r.ops.read) {
-      const marker = this.marker();
-      const call = await this.target.update(viewer, r.name, mine.id, marker);
-      const check = call.ok ? await this.target.read(this.a, r.name, mine.id) : undefined;
-      if (check?.text.includes(marker)) {
-        this.report("api/role-not-enforced", call, viewer, mine, [
-          { label: "As tenant A's read-only member: update", sent: call.sent, received: summary(call) },
-          {
-            label: "As tenant A: the change is there",
-            sent: check.sent,
-            received: summary(check, { marker }),
-          },
-        ]);
+    if (mine) {
+      for (const route of r.updates) {
+        const res = await this.target.update(viewer, r.name, mine.id, this.marker(), route);
+        if (!res?.call.ok) continue;
+        const proof = await this.confirm(mine, res, r);
+        if (proof) {
+          this.report("api/role-not-enforced", res.call, viewer, mine, [
+            {
+              label: `As tenant A's read-only member: ${route}`,
+              sent: res.call.sent,
+              received: this.summary(res.call),
+            },
+            proof,
+          ]);
+        }
       }
     }
     this.cover(r, { check: "writes as a read-only member" });
@@ -240,26 +341,24 @@ class Run {
         if (!call.ok) continue;
         const check = r.ops.read ? await this.target.read(this.b, r.name, theirs.id) : undefined;
         if (check && !check.ok) {
-          theirs.gone = true;
-          this.markChildrenGone(theirs);
+          this.markGone(theirs);
           this.report(rule, call, as, theirs, [
             this.createdEvidence(theirs),
-            { label: `${who(as)}: delete`, sent: call.sent, received: summary(call) },
-            { label: "As tenant B: the record is gone", sent: check.sent, received: summary(check) },
+            { label: `${who(as)}: delete`, sent: call.sent, received: this.summary(call) },
+            { label: "As tenant B: the record is gone", sent: check.sent, received: this.summary(check) },
           ]);
         }
       }
     }
     const mine = this.canaryOf(r, this.a);
-    if (this.viewer && mine) {
+    if (this.viewer && mine && !r.self) {
       const call = await this.target.remove(this.viewer, r.name, mine.id);
       const check = call.ok && r.ops.read ? await this.target.read(this.a, r.name, mine.id) : undefined;
       if (check && !check.ok) {
-        mine.gone = true;
-        this.markChildrenGone(mine);
+        this.markGone(mine);
         this.report("api/role-not-enforced", call, this.viewer, mine, [
-          { label: "As tenant A's read-only member: delete", sent: call.sent, received: summary(call) },
-          { label: "As tenant A: the record is gone", sent: check.sent, received: summary(check) },
+          { label: "As tenant A's read-only member: delete", sent: call.sent, received: this.summary(call) },
+          { label: "As tenant A: the record is gone", sent: check.sent, received: this.summary(check) },
         ]);
       }
     }
@@ -289,12 +388,12 @@ class Run {
             {
               label: `Sign up with ${field}: ${JSON.stringify(value)}`,
               sent: res.signup.sent,
-              received: summary(res.signup),
+              received: this.summary(res.signup),
             },
             {
               label: "The new account's own profile",
               sent: res.profile.sent,
-              received: summary(res.profile),
+              received: this.summary(res.profile),
             },
           ],
           `${res.signup.route} ${field}`,
@@ -306,29 +405,29 @@ class Run {
   async cleanup(): Promise<void> {
     const left: string[] = [];
     for (const c of [...this.canaries].reverse()) {
-      if (c.gone) continue;
+      if (c.gone || c.account) continue;
       const r = this.order.find((x) => x.name === c.resource);
       if (!r?.ops.delete) {
-        left.push(`${c.resource} ${c.id}`);
+        left.push(`${singular(c.resource)} ${c.id}`);
         continue;
       }
       try {
         const call = await this.target.remove(c.owner, c.resource, c.id);
-        if (call.ok || call.status === 404) {
-          c.gone = true;
-          this.markChildrenGone(c);
-        } else left.push(`${c.resource} ${c.id} (${call.status})`);
+        if (call.ok || call.status === 404) this.markGone(c);
+        else left.push(`${singular(c.resource)} ${c.id} (${call.status})`);
       } catch (error) {
-        left.push(`${c.resource} ${c.id} (${(error as Error).message})`);
+        left.push(`${singular(c.resource)} ${c.id} (${(error as Error).message})`);
       }
     }
-    if (left.length > 0)
+    if (left.length > 0) {
       this.notes.push(
-        `Canary records left behind (no delete route or the delete failed): ${left.join(", ")}.`,
+        `Canary records left behind (no delete route, or the delete failed): ${left.join(", ")}.`,
       );
+    }
   }
 
   result(): ProbeResult {
+    const records = this.canaries.filter((c) => !c.account);
     return {
       kind: "api",
       findings: [...this.findings.values()],
@@ -336,8 +435,8 @@ class Run {
       notes: this.notes,
       stats: {
         requests: this.opts.guard.requestsSent,
-        "canary records": this.canaries.length,
-        "canaries cleaned up": this.canaries.filter((c) => c.gone).length,
+        "canary records": records.length,
+        "canaries cleaned up": records.filter((c) => c.gone).length,
       },
     };
   }
@@ -351,7 +450,7 @@ class Run {
     rule: RuleId,
   ): Promise<void> {
     const call = await this.target.read(as, canary.resource, canary.id, route);
-    if (!contains(call, canary)) return;
+    if (!contains(call, needle(canary))) return;
     // A route anyone can read is reported once, as signed-out.
     if (rule === "api/cross-tenant-read" && this.findings.has(key("api/signed-out-read", call.route))) return;
     this.report(rule, call, as, canary, [this.createdEvidence(canary)]);
@@ -363,20 +462,20 @@ class Run {
     parents: Record<string, string>,
   ): Promise<Canary | undefined> {
     const marker = this.marker();
-    const { call, id } = await this.target.create(owner, r.name, { marker, parents });
+    const { call, id, marked } = await this.target.create(owner, r.name, { marker, parents });
     if (!call.ok || !id) {
       this.notes.push(
-        `${call.route} as tenant ${owner.label.toUpperCase()} returned ${call.status}${id ? "" : " with no id"}: ${call.text.slice(0, 160)}`,
+        `${call.route} as tenant ${owner.label.toUpperCase()} returned ${call.status}${id ? "" : " with no id"}: ${this.redact(call.text.slice(0, 160))}`,
       );
       return undefined;
     }
-    return this.register(r, id, call.text.includes(marker) ? marker : undefined, owner, parents);
+    return this.register(id, marked ? marker : undefined, r, owner, parents);
   }
 
   private register(
-    r: ResourceSpec,
     id: string,
     marker: string | undefined,
+    r: ResourceSpec,
     owner: Session,
     parents: Record<string, string>,
   ): Canary {
@@ -386,7 +485,7 @@ class Run {
     return c;
   }
 
-  /** The first canary of a resource owned by this session (the one made in the create phase). */
+  /** The first live canary of a resource owned by this session (the one made in the create phase). */
   private canaryOf(r: ResourceSpec, owner: Session): Canary | undefined {
     return this.canaries.find((c) => c.resource === r.name && c.owner === owner && !c.gone);
   }
@@ -404,8 +503,9 @@ class Run {
   }
 
   /** Records created under a deleted record are usually deleted with it. */
-  private markChildrenGone(parent: Canary): void {
-    for (const c of this.canaries) if (Object.values(c.parents).includes(parent.id)) c.gone = true;
+  private markGone(c: Canary): void {
+    c.gone = true;
+    for (const child of this.canaries) if (Object.values(child.parents).includes(c.id)) child.gone = true;
   }
 
   private marker(): string {
@@ -414,10 +514,33 @@ class Run {
   }
 
   private createdEvidence(c: Canary): Evidence {
+    const who = `As tenant ${c.owner.label.toUpperCase()}`;
+    if (c.account) return { label: `${who}: its own account, ${c.id}` };
     return {
-      label: `As tenant ${c.owner.label.toUpperCase()}: created canary ${singular(c.resource)} ${c.id}`,
+      label: `${who}: created canary ${singular(c.resource)} ${c.id}`,
       received: c.marker ? `marked ${c.marker}` : "no text field to mark, so recognised by its id",
     };
+  }
+
+  /** Every password and token this run knows, blanked. */
+  private redact(text: string): string {
+    let out = text;
+    for (const s of this.secrets) out = out.split(s).join("********");
+    return out;
+  }
+
+  /** The status and the part of the body that matters (the matching record, not the whole list), redacted. */
+  private summary(call: Call, match?: { marker?: string | undefined; id?: string | undefined }): string {
+    let body: unknown = call.body;
+    if (Array.isArray(body) && match) {
+      const hit = body.find((x) => {
+        const s = JSON.stringify(x);
+        return (match.marker && s.includes(match.marker)) || (match.id && s.includes(match.id));
+      });
+      if (hit) body = [hit, ...(body.length > 1 ? [`… ${body.length - 1} more`] : [])];
+    }
+    const text = this.redact(typeof body === "string" ? body : JSON.stringify(body));
+    return `${call.status}${text ? ` ${text.length > 600 ? text.slice(0, 600) + " …" : text}` : ""}`;
   }
 
   private report(
@@ -432,9 +555,18 @@ class Run {
     const existing = this.findings.get(k);
     const evidence: Evidence[] = before.some((e) => e.sent === call.sent)
       ? before
-      : [...before, { label: `${who(as)}: ${call.route}`, sent: call.sent, received: summary(call, canary) }];
+      : [
+          ...before,
+          {
+            label: `${who(as)}: ${call.route}`,
+            sent: this.redact(call.sent),
+            received: this.summary(call, canary && needle(canary)),
+          },
+        ];
     if (existing) {
-      existing.evidence.push(...evidence.filter((e) => !existing.evidence.some((x) => x.sent === e.sent)));
+      existing.evidence.push(
+        ...evidence.filter((e) => !existing.evidence.some((x) => x.sent === e.sent && x.label === e.label)),
+      );
       return;
     }
     this.findings.set(
@@ -445,7 +577,7 @@ class Run {
         target,
         detail: detailFor(rule, canary),
         evidence,
-        repro: call.repro,
+        repro: this.redact(call.repro),
         fix: fixFor(rule, call.route, canary, this.opts.tenantField),
       }),
     );
@@ -453,10 +585,14 @@ class Run {
 
   private cover(r: ResourceSpec, add: { check?: string; skipped?: string }): void {
     const item = this.coverage.get(r.name) ?? { target: r.name, checks: [] };
-    if (add.check) item.checks.push(add.check);
+    if (add.check && !item.checks.includes(add.check)) item.checks.push(add.check);
     if (add.skipped && !item.skipped) item.skipped = add.skipped;
     this.coverage.set(r.name, item);
   }
+}
+
+function needle(c: Canary): { marker?: string; id?: string } {
+  return c.marker ? { marker: c.marker } : { id: c.id };
 }
 
 function key(rule: string, target: string): string {
@@ -496,22 +632,8 @@ function profileValue(body: unknown, field: string): unknown {
   return undefined;
 }
 
-/** The status and the part of the body that matters: the matching record, not the whole list. */
-function summary(call: Call, needle?: { marker?: string; id?: string }): string {
-  let body: unknown = call.body;
-  if (Array.isArray(body) && needle) {
-    const hit = body.find((x) => {
-      const s = JSON.stringify(x);
-      return (needle.marker && s.includes(needle.marker)) || (needle.id && s.includes(needle.id));
-    });
-    if (hit) body = [hit, ...(body.length > 1 ? [`… ${body.length - 1} more`] : [])];
-  }
-  const text = typeof body === "string" ? body : JSON.stringify(body);
-  return `${call.status}${text ? ` ${text.length > 600 ? text.slice(0, 600) + " …" : text}` : ""}`;
-}
-
 function titleFor(rule: RuleId, route: string, c: Canary | undefined): string {
-  const res = c ? singular(c.resource) : "record";
+  const res = c ? (c.account ? "account" : singular(c.resource)) : "record";
   switch (rule) {
     case "api/cross-tenant-read":
       return `Tenant A can read tenant B's ${res} through ${route}`;
@@ -531,31 +653,39 @@ function titleFor(rule: RuleId, route: string, c: Canary | undefined): string {
       return `A read-only member can use ${route}`;
     case "api/privilege-field-accepted":
       return `Sign-up accepts ${route.split(" ").pop()} from the client`;
+    case "api/credential-exposed":
+      return `${route} returns another account's password or token`;
     default:
       return route;
   }
 }
 
 function detailFor(rule: RuleId, c: Canary | undefined): string {
-  const rec = c ? `the canary ${singular(c.resource)} ${c.id}` : "a record";
+  const rec = c
+    ? c.account
+      ? `tenant B's own account (${c.id})`
+      : `the canary ${singular(c.resource)} ${c.id}`
+    : "a record";
   switch (rule) {
     case "api/cross-tenant-read":
     case "api/cross-tenant-list":
       return `Tenant B created ${rec} through its own session. Signed in as tenant A, this route returned it.`;
     case "api/cross-tenant-write":
-      return `Signed in as tenant A, an update to ${rec} succeeded, and tenant B's own read shows the new value.`;
+      return `Signed in as tenant A, a change to ${rec} succeeded, and tenant B's side confirms it.`;
     case "api/cross-tenant-delete":
       return `Signed in as tenant A, deleting ${rec} succeeded, and tenant B can no longer read it.`;
     case "api/tenant-field-trusted":
-      return "Tenant A created a record with tenant B's id in the body. Tenant B can read the new record, so the server used the body's tenant instead of the session's.";
+      return "Tenant A created a record with tenant B's id in the body. Tenant B's own list shows the new record, so the server used the body's tenant instead of the session's.";
     case "api/signed-out-read":
       return `With no credentials at all, this route returned ${rec}.`;
     case "api/signed-out-write":
-      return `With no credentials at all, a change to ${rec} succeeded and the owner's read confirms it.`;
+      return `With no credentials at all, a change to ${rec} succeeded and the owner's side confirms it.`;
     case "api/role-not-enforced":
-      return "Signed in as a member of tenant A whose role should only read, this write succeeded, and tenant A's own read confirms it.";
+      return "Signed in as a member of tenant A whose role should only read, this write succeeded, and tenant A's own side confirms it.";
     case "api/privilege-field-accepted":
       return "A new account sent the field in its sign-up request, and its own profile now carries it.";
+    case "api/credential-exposed":
+      return "The response contains tenant B's password or session token, which nobody but B should ever see. Values are blanked in this report.";
     default:
       return "";
   }
@@ -567,14 +697,16 @@ function fixFor(rule: RuleId, route: string, c: Canary | undefined, tenantField:
     case "api/cross-tenant-read":
     case "api/cross-tenant-write":
     case "api/cross-tenant-delete":
-      return [
-        `Scope the lookup by the caller's tenant, taken from the session:`,
-        `  select ... from ${c?.resource ?? "records"} where id = $1 and ${field} = $2  -- $2 = session.${field}`,
-        `Return 404 when no row matches (a 403 tells the caller the record exists). For ${route}, put the`,
-        `check in one helper that every handler for this resource uses, so the next route can't forget it.`,
-      ].join("\n");
+      return c?.account
+        ? `Act on the signed-in account, not the one named in the path: take the user from the session, and\nreturn 403 when the path names someone else (or drop the path parameter).`
+        : [
+            `Scope the lookup by the caller's tenant, taken from the session:`,
+            `  select ... from ${c?.resource ?? "records"} where id = $1 and ${field} = $2  -- $2 = session.${field}`,
+            `Return 404 when no row matches (a 403 tells the caller the record exists). For ${route}, put the`,
+            `check in one helper that every handler for this resource uses, so the next route can't forget it.`,
+          ].join("\n");
     case "api/cross-tenant-list":
-      return route.split("/").length > 3
+      return route.split("/").length > 3 && route.includes("{")
         ? `Before listing, load the parent record scoped to the caller's tenant and return 404 if it isn't theirs;\nthen list only the children of that parent.`
         : `Filter the list by the caller's tenant from the session: where ${field} = session.${field}.`;
     case "api/tenant-field-trusted":
@@ -586,6 +718,8 @@ function fixFor(rule: RuleId, route: string, c: Canary | undefined, tenantField:
       return `Check the member's role before any write: only roles that may change data (owner, manager) pass.\nKeep the role check next to the tenant check, in the one helper every write handler calls.`;
     case "api/privilege-field-accepted":
       return `Build the new account from an allowlist of sign-up fields (email, password, name). Privileges are\ngranted by an existing admin through a separate route, never read from the sign-up body.`;
+    case "api/credential-exposed":
+      return `Remove the route, or put it behind an admin check and return only public fields. Store passwords\nonly as salted hashes (scrypt, argon2), so a leak like this can't reveal them.`;
     default:
       return "";
   }

@@ -50,8 +50,8 @@ for (const build of ["flawed", "fixed"] as const) {
         const f = result.findings.find((x) => x.rule === "api/cross-tenant-write")!;
         expect(f.evidence.map((e) => e.label)).toEqual([
           expect.stringMatching(/^As tenant B: created canary ticket /),
-          "As tenant A: update",
-          "As tenant B: B's own read shows the change",
+          "As tenant A: PATCH /tickets/{id}",
+          "As tenant B: the owner's own read shows the change",
         ]);
         expect(f.repro).toContain("Authorization: Bearer $TOKEN_A");
       });
