@@ -1,0 +1,39 @@
+# preflight against VAmPI, a deliberately vulnerable API (github.com/erev0s/VAmPI), run locally by
+# `npm run vampi`. VAmPI isn't multi-tenant, so each user is its own tenant: two throwaway accounts
+# sign up, and each tries to reach the other's books and account.
+name: VAmPI
+api:
+  base_url: ${VAMPI_URL:-http://127.0.0.1:5002}
+  openapi: ../../.vampi/src/openapi_specs/openapi3.yml
+  auth:
+    login:
+      {
+        request: POST /users/v1/login,
+        body: { username: "{{username}}", password: "{{password}}" },
+        token: auth_token,
+      }
+    signup:
+      request: POST /users/v1/register
+      body: { username: "{{username}}", password: "{{password}}", email: "{{email}}" }
+    me: { request: GET /me, tenant: data.username }
+    privilege_fields: { admin: true }
+  identities:
+    a:
+      {
+        signup: true,
+        login: { username: preflight_a, password: preflight-a-practice, email: preflight_a@example.test },
+      }
+    b:
+      {
+        signup: true,
+        login: { username: preflight_b, password: preflight-b-practice, email: preflight_b@example.test },
+      }
+  resources:
+    # A book's title is public (every user sees the list); its secret is private. The canary marker goes
+    # in the secret, and the title, which is also the book's id, gets a plain unique value.
+    books: { body: { book_title: "{{name}}", secret: "{{canary}}" }, id: body.book_title }
+    users: { self: "{{username}}" }
+    createdb: { skip: GET /createdb drops and reseeds the database }
+
+safety:
+  requests_per_second: 20

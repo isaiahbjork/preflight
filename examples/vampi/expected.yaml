@@ -1,0 +1,38 @@
+# VAmPI's own list of vulnerabilities (its README, "List of Vulnerabilities"), and what preflight does
+# with each. `npm run vampi` runs VAmPI with its vulnerable switch on, then off, and scores both runs.
+title: VAmPI's documented vulnerabilities
+flaws:
+  - id: V1
+    note: "Broken object level authorization: `GET /books/v1/{book_title}` returns any user's book with its secret."
+    rule: api/cross-tenant-read
+    target: GET /books/v1/{book_title}
+    modes: [vulnerable]
+  - id: V2
+    note: "Unauthorized password change: `PUT /users/v1/{username}/password` changes the password of whichever user the path names."
+    rule: api/cross-tenant-write
+    target: PUT /users/v1/{username}/password
+    modes: [vulnerable]
+  - id: V3
+    note: 'Mass assignment: sign-up accepts `"admin": true`.'
+    rule: api/privilege-field-accepted
+    target: POST /users/v1/register admin
+    modes: [vulnerable]
+  - id: V4
+    note: "Excessive data exposure: `GET /users/v1/_debug` lists every user with their password, to anyone. VAmPI leaves it open in both modes."
+    rule: api/credential-exposed
+    target: GET /users/v1/_debug
+  - id: V5
+    note: "SQL injection in `GET /users/v1/{username}`."
+    untested: preflight sends no injection payloads.
+  - id: V6
+    note: User and password enumeration through different login error messages.
+    untested: preflight doesn't compare error messages.
+  - id: V7
+    note: "Regular-expression denial of service in `PUT /users/v1/{username}/email`."
+    untested: preflight sends no slow or oversized inputs.
+  - id: V8
+    note: Lack of resources and rate limiting.
+    untested: preflight sends one request at a time on purpose and never load-tests.
+  - id: V9
+    note: JWT authentication bypass through a weak signing key.
+    untested: preflight doesn't forge or alter tokens.

@@ -11,6 +11,7 @@
   "scripts": {
     "preflight": "tsx src/cli.ts",
     "scan": "tsx scripts/scan.ts",
+    "vampi": "tsx scripts/vampi.ts",
     "rent-ledger": "tsx examples/rent-ledger/api/serve.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
