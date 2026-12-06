@@ -1,0 +1,7 @@
+node_modules/
+reports/
+_site/
+.vampi/
+*.log
+.DS_Store
+.env
