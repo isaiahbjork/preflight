@@ -32,6 +32,8 @@ export interface ApiResource {
   routes: Partial<Record<"list" | "create" | "read" | "update" | "delete", Route>>;
   /** GET routes under the item path that aren't resources of their own: /payments/{id}/receipt. */
   extraReads: Route[];
+  /** PUT or PATCH routes under the item path that change one field: /users/{username}/password. */
+  extraWrites: Route[];
   /** Nested collections name their parent in the path: /leases/{leaseId}/payments. */
   parent?: { resource: string; param: string };
 }
@@ -75,23 +77,24 @@ function group(routes: Route[]): ApiResource[] {
   const byName = new Map<string, ApiResource>();
   const get = (name: string) => {
     let r = byName.get(name);
-    if (!r) byName.set(name, (r = { name, routes: {}, extraReads: [] }));
+    if (!r) byName.set(name, (r = { name, routes: {}, extraReads: [], extraWrites: [] }));
     return r;
   };
-  const segs = (p: string) => p.split("/").filter(Boolean);
   const isParam = (s: string | undefined) => !!s && /^\{.+\}$/.test(s);
+  // Names come from the path without version segments: /books/v1/{title} is the books resource.
+  const names = (p: string) => p.split("/").filter((x) => x && !/^v\d+(\.\d+)?$/i.test(x));
 
   // Item paths first: /leases/{id} makes "leases" a resource.
   const itemPaths = new Map<string, string>();
   for (const r of routes) {
-    const s = segs(r.path);
+    const s = names(r.path);
     if (s.length >= 2 && isParam(s[s.length - 1]) && !isParam(s[s.length - 2]))
       itemPaths.set(r.path, s[s.length - 2]!);
   }
   const resourceNames = new Set(itemPaths.values());
 
   for (const r of routes) {
-    const s = segs(r.path);
+    const s = names(r.path);
     const last = s[s.length - 1];
     if (itemPaths.has(r.path)) {
       const res = get(itemPaths.get(r.path)!);
@@ -102,24 +105,25 @@ function group(routes: Route[]): ApiResource[] {
     }
     if (!last || isParam(last)) continue;
     const before = s[s.length - 2];
-    const hasMethods = routes.filter((x) => x.path === r.path).map((x) => x.method);
-    // /payments/{id}/receipt: GET only, under a known item path, not a resource of its own.
-    if (isParam(before) && hasMethods.every((m) => m === "GET") && !resourceNames.has(last)) {
-      const ownerPath = "/" + s.slice(0, -1).join("/");
-      const owner = itemPaths.get(ownerPath);
+    const methods = routes.filter((x) => x.path === r.path).map((x) => x.method);
+    // A path under one record that isn't a resource of its own: /payments/{id}/receipt (a read),
+    // /users/{username}/password (a write to that record).
+    if (isParam(before) && !methods.includes("POST") && !resourceNames.has(last)) {
+      const owner = itemPaths.get(r.path.slice(0, r.path.lastIndexOf("/")));
       if (owner && r.method === "GET") get(owner).extraReads.push(r);
+      if (owner && (r.method === "PUT" || r.method === "PATCH")) get(owner).extraWrites.push(r);
       continue;
     }
     const res = get(last);
     res.collection = r.path;
     if (r.method === "GET") res.routes.list = r;
     if (r.method === "POST") res.routes.create = r;
-    if (isParam(before) && s.length >= 3) {
-      const parentName = s[s.length - 3]!;
-      res.parent = { resource: parentName, param: before!.slice(1, -1) };
-    }
+    if (isParam(before) && s.length >= 3)
+      res.parent = { resource: s[s.length - 3]!, param: before!.slice(1, -1) };
   }
-  return [...byName.values()].filter((r) => Object.keys(r.routes).length > 0 || r.extraReads.length > 0);
+  return [...byName.values()].filter(
+    (r) => Object.keys(r.routes).length > 0 || r.extraReads.length > 0 || r.extraWrites.length > 0,
+  );
 }
 
 export function operations(r: ApiResource): Operations {
