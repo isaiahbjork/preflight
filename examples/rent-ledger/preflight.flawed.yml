@@ -4,3 +4,6 @@ name: Rent Ledger (flawed build)
 
 db:
   migrations: [db/migrations, db/flaws]
+
+api:
+  base_url: ${RENT_LEDGER_URL:-http://127.0.0.1:4318}

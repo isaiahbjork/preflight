@@ -1,0 +1,133 @@
+openapi: 3.1.0
+info:
+  title: Rent Ledger API
+  version: 1.0.0
+  description: >
+    Server routes for Rent Ledger. Every route except sign-up and login needs a bearer token, and every
+    record belongs to the caller's org. Owners and managers can write; viewers can only read.
+security:
+  - bearer: []
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer }
+  schemas:
+    PropertyInput:
+      type: object
+      required: [name, address]
+      properties:
+        name: { type: string }
+        address: { type: string, example: 14 Harbor Lane }
+        units: { type: integer, minimum: 1, example: 4 }
+    LeaseInput:
+      type: object
+      required: [property_id, resident_name, unit, resident_email, rent_cents, starts_on]
+      properties:
+        property_id: { type: string, format: uuid }
+        resident_name: { type: string }
+        unit: { type: string, example: 1A }
+        resident_email: { type: string, format: email }
+        rent_cents: { type: integer, minimum: 1, example: 150000 }
+        starts_on: { type: string, format: date }
+    LeasePatch:
+      type: object
+      properties:
+        resident_name: { type: string }
+        resident_email: { type: string, format: email }
+        rent_cents: { type: integer, minimum: 1 }
+        status: { type: string, enum: [active, ended] }
+    PaymentInput:
+      type: object
+      required: [amount_cents, paid_on, method]
+      properties:
+        amount_cents: { type: integer, minimum: 1, example: 150000 }
+        paid_on: { type: string, format: date }
+        method: { type: string, enum: [ach, card, check] }
+    TicketInput:
+      type: object
+      required: [property_id, title]
+      properties:
+        property_id: { type: string, format: uuid }
+        title: { type: string }
+    TicketPatch:
+      type: object
+      properties:
+        title: { type: string }
+        status: { type: string, enum: [open, scheduled, done] }
+paths:
+  /auth/signup:
+    post:
+      summary: Create an account and a new org, owned by it.
+      security: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, org_name]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string, minLength: 12 }
+                org_name: { type: string }
+      responses: { "201": { description: Created } }
+  /auth/login:
+    post:
+      security: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string }
+                password: { type: string }
+      responses: { "200": { description: "{ token }" } }
+  /me:
+    get:
+      responses: { "200": { description: "{ user_id, email, org_id, role, is_staff }" } }
+  /properties:
+    get: { responses: { "200": { description: The org's properties } } }
+    post:
+      requestBody:
+        { content: { application/json: { schema: { $ref: "#/components/schemas/PropertyInput" } } } }
+      responses: { "201": { description: Created } }
+  /properties/{id}:
+    get: { responses: { "200": { description: A property } } }
+    patch:
+      requestBody:
+        { content: { application/json: { schema: { $ref: "#/components/schemas/PropertyInput" } } } }
+      responses: { "200": { description: Updated } }
+    delete: { responses: { "204": { description: Deleted } } }
+  /leases:
+    get: { responses: { "200": { description: The org's leases } } }
+    post:
+      requestBody: { content: { application/json: { schema: { $ref: "#/components/schemas/LeaseInput" } } } }
+      responses: { "201": { description: Created } }
+  /leases/{id}:
+    get: { responses: { "200": { description: A lease } } }
+    patch:
+      requestBody: { content: { application/json: { schema: { $ref: "#/components/schemas/LeasePatch" } } } }
+      responses: { "200": { description: Updated } }
+    delete: { responses: { "204": { description: Deleted } } }
+  /leases/{leaseId}/payments:
+    get: { responses: { "200": { description: Payments on the lease } } }
+    post:
+      requestBody:
+        { content: { application/json: { schema: { $ref: "#/components/schemas/PaymentInput" } } } }
+      responses: { "201": { description: Recorded } }
+  /payments/{id}:
+    get: { responses: { "200": { description: A payment } } }
+    delete: { responses: { "204": { description: Deleted } } }
+  /payments/{id}/receipt:
+    get: { responses: { "200": { description: A receipt for one payment, with the lease and property } } }
+  /tickets:
+    get: { responses: { "200": { description: The org's maintenance tickets } } }
+    post:
+      requestBody: { content: { application/json: { schema: { $ref: "#/components/schemas/TicketInput" } } } }
+      responses: { "201": { description: Opened } }
+  /tickets/{id}:
+    get: { responses: { "200": { description: A ticket } } }
+    patch:
+      requestBody: { content: { application/json: { schema: { $ref: "#/components/schemas/TicketPatch" } } } }
+      responses: { "200": { description: Updated } }
+    delete: { responses: { "204": { description: Deleted } } }
