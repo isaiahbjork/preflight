@@ -114,7 +114,9 @@ export async function main(argv: string[]): Promise<number> {
       console.error(`${error.name}: ${error.message}`);
       return 2;
     }
-    throw error;
+    // Anything else is a failed run, never a finding: exit 1 would read as "found something" in CI.
+    console.error(error instanceof Error ? (error.stack ?? error.message) : String(error));
+    return 2;
   }
 }
 

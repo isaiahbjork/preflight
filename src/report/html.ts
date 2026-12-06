@@ -68,7 +68,7 @@ export function toHtml(report: RunReport, opts: HtmlOptions = {}): string {
         .join("")}</p>
     </div>
     ${fs.length ? `<div class="toolbar"><button type="button" data-toggle>Expand all</button></div>` : ""}
-    ${fs.length ? fs.map(findingHtml).join("") : `<p class="clean">No findings. Every check below ran and passed.</p>`}
+    ${fs.length ? fs.map(findingHtml).join("") : `<p class="clean">No findings from the checks listed below. Anything skipped says why.</p>`}
     ${coverageHtml(r)}
     ${r.notes.length ? `<h3>Notes</h3><ul class="notes">${r.notes.map((n) => `<li>${inline(n)}</li>`).join("")}</ul>` : ""}
   </section>`;
@@ -107,13 +107,15 @@ function lede(report: RunReport, open: number, accepted: number): string {
     } else {
       const callers = r.callers ?? ["two tenants", "a signed-out caller"];
       const made = r.stats["canary records"] ?? 0;
-      const cleaned = r.stats["canaries cleaned up"] ?? 0;
+      const cleaned = r.stats["canaries deleted"] ?? 0;
       const after =
         cleaned === made
-          ? "it created and then deleted"
-          : `it created (${cleaned} deleted again; the notes list the rest)`;
+          ? made === 1
+            ? "deleted at the end"
+            : "all deleted at the end"
+          : `${cleaned} deleted at the end and ${made - cleaned} left, as the notes explain`;
       parts.push(
-        `sent ${statLabel("requests", r.stats.requests ?? 0)} to the API as ${list(callers)}, around ${statLabel("canary records", made)} ${after}`,
+        `sent ${statLabel("requests", r.stats.requests ?? 0)} to the API as ${list(callers)}, and created ${statLabel("canary records", made)}, ${after}`,
       );
     }
   }

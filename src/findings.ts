@@ -110,7 +110,9 @@ export function applyIgnores(
 /** "1 view", "2 views", "1 policy", "1 canary record". Stats keys are written in the plural. */
 export function statLabel(key: string, n: number): string {
   if (n !== 1) return `${n} ${key}`;
-  const [first, ...rest] = key.split(" ");
-  const one = first!.endsWith("ies") ? first!.slice(0, -3) + "y" : first!.replace(/s$/, "");
-  return `${n} ${[one, ...rest].join(" ")}`;
+  // The noun is the first plural word: "migration files", "canary records", "tables queried as users".
+  const words = key.split(" ");
+  const i = words.findIndex((w) => w.endsWith("s"));
+  if (i >= 0) words[i] = words[i]!.endsWith("ies") ? words[i]!.slice(0, -3) + "y" : words[i]!.slice(0, -1);
+  return `${n} ${words.join(" ")}`;
 }

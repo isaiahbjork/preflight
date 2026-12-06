@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { API_NOT_COVERED, runApi } from "./api/index.ts";
-import type { LoadedConfig } from "./config.ts";
+import { ConfigError, type LoadedConfig } from "./config.ts";
 import { DB_NOT_COVERED, runDb } from "./db/index.ts";
 import { applyIgnores, type Finding, type ProbeResult, type RunReport } from "./findings.ts";
 
@@ -18,14 +18,15 @@ export async function run(
   const { config, dir } = loaded;
   const startedAt = new Date().toISOString();
   const results: ProbeResult[] = [];
+  if (sections.length === 0) throw new ConfigError(`${loaded.path} has neither a "db" nor an "api" section`);
   for (const section of sections) {
     if (section === "db") {
-      if (!config.db) throw new Error(`${loaded.path} has no "db" section`);
+      if (!config.db) throw new ConfigError(`${loaded.path} has no "db" section`);
       const r = await runDb(config.db, dir);
       r.notes.push(...DB_NOT_COVERED);
       results.push(r);
     } else {
-      if (!config.api) throw new Error(`${loaded.path} has no "api" section`);
+      if (!config.api) throw new ConfigError(`${loaded.path} has no "api" section`);
       const r = await runApi(config.api, dir, config.safety);
       pinToOpenApi(r.findings, resolve(dir, config.api.openapi));
       r.notes.push(...API_NOT_COVERED);
