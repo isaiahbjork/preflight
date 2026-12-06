@@ -224,15 +224,22 @@ export class HttpTarget implements TenantTarget {
     if (body !== undefined) headers["content-type"] = "application/json";
     Object.assign(headers, (as?.credentials as HttpCredentials | undefined)?.headers);
 
-    const res = await this.guard.schedule(() =>
-      fetch(url, {
-        method,
-        headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
-        redirect: "manual",
-        signal: AbortSignal.timeout(15_000),
-      }),
-    );
+    const res = await this.guard.schedule(async () => {
+      try {
+        return await fetch(url, {
+          method,
+          headers,
+          body: body === undefined ? undefined : JSON.stringify(body),
+          redirect: "manual",
+          signal: AbortSignal.timeout(15_000),
+        });
+      } catch (error) {
+        const cause = (error as { cause?: { code?: string } }).cause?.code ?? (error as Error).message;
+        throw new TargetError(
+          `${method} ${url} failed (${cause}). Is the app running at ${this.cfg.base_url}?`,
+        );
+      }
+    });
     const text = await res.text();
     let parsed: unknown = text;
     try {
