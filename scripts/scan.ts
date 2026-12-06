@@ -39,5 +39,7 @@ for (const build of ["flawed", "fixed"] as const) {
   }
 }
 
-console.log(failed ? "\nscan: FAILED" : "\nscan: flawed build 17 of 17 found, 0 unexpected; fixed build clean");
+console.log(
+  failed ? "\nscan: FAILED" : "\nscan: flawed build 17 of 17 found, 0 unexpected; fixed build clean",
+);
 process.exitCode = failed ? 1 : 0;
