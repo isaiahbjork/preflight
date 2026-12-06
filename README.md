@@ -157,4 +157,4 @@ scripts/                scan (both Rent Ledger builds), vampi, the Pages site
 test/                   unit tests, end-to-end runs on Rent Ledger, Team Notes and Task Board, reports, CLI
 ```
 
-MIT license. Built by [Isaiah Bjorklund](https://isaiahbjork.com).
+The code is MIT licensed. The Bjork Grotesk font files in `assets/fonts/` are under their own license, and the signature mark (`docs/signature.svg`) is not licensed for reuse: [LICENSE-BJORK-GROTESK.md](assets/fonts/LICENSE-BJORK-GROTESK.md). Built by [Isaiah Bjorklund](https://isaiahbjork.com).
