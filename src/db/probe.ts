@@ -37,7 +37,9 @@ export async function probeRelations(
     const probe: RelationProbe = { path, observations: [] };
     out.push(probe);
 
-    const anonRows = await asCaller(db, { role: "anon" }, async (tx) => count(tx, `select count(*)::int as n from ${quote(r)}`));
+    const anonRows = await asCaller(db, { role: "anon" }, async (tx) =>
+      count(tx, `select count(*)::int as n from ${quote(r)}`),
+    );
     if (anonRows !== undefined && anonRows > 0) {
       probe.observations.push({
         kind: "anon-read",
@@ -54,9 +56,12 @@ export async function probeRelations(
         probe.skipped = "no primary key, so rows can't be traced to a tenant through foreign keys";
         continue;
       }
-      for (const [me, other] of [["a", "b"], ["b", "a"]] as const) {
+      for (const [me, other] of [
+        ["a", "b"],
+        ["b", "a"],
+      ] as const) {
         const sql = `select count(*)::int as n from ${quote(r)} where ${ident(path.column)}::text = $1`;
-        const theirs = await count(db, sql, [users[other].tenant]);
+        const theirs = (await db.query<{ n: number }>(sql, [users[other].tenant])).rows[0]?.n ?? 0;
         const seen = await asCaller(db, claims(users[me]), (tx) => count(tx, sql, [users[other].tenant]));
         if (seen !== undefined && seen > 0) {
           probe.observations.push({
@@ -64,16 +69,21 @@ export async function probeRelations(
             as: me,
             rows: seen,
             of: theirs,
-            sql: sqlAs(users[me], `select * from ${quote(r)} where ${ident(path.column)} = '${users[other].tenant}';`),
+            sql: sqlAs(
+              users[me],
+              `select * from ${quote(r)} where ${ident(path.column)} = '${users[other].tenant}';`,
+            ),
           });
         }
       }
-      if (r.kind === "view") probe.skipped = "view: reads only (writes go through its tables)";
       continue;
     }
 
     const rows = (await db.query<{ k: string; tenant: string }>(owners)).rows;
-    for (const [me, other] of [["a", "b"], ["b", "a"]] as const) {
+    for (const [me, other] of [
+      ["a", "b"],
+      ["b", "a"],
+    ] as const) {
       const theirKeys = rows.filter((row) => row.tenant === users[other].tenant).map((row) => row.k);
       if (theirKeys.length === 0) continue;
       const key = keyExpr("t", r);
@@ -138,7 +148,11 @@ function sqlAs(user: DbUser, statement: string): string {
 }
 
 /** Runs `fn` as an API role with the given JWT claims, then rolls everything back. */
-async function asCaller<T>(db: PGlite, jwt: Record<string, string>, fn: (tx: Transaction) => Promise<T>): Promise<T> {
+async function asCaller<T>(
+  db: PGlite,
+  jwt: Record<string, string>,
+  fn: (tx: Transaction) => Promise<T>,
+): Promise<T> {
   let result!: T;
   await db.transaction(async (tx) => {
     await tx.exec(`set local role ${jwt.role === "anon" ? "anon" : "authenticated"}`);
@@ -150,11 +164,15 @@ async function asCaller<T>(db: PGlite, jwt: Record<string, string>, fn: (tx: Tra
 }
 
 /** A count, or undefined when the role isn't allowed to run the query at all. */
-async function count(tx: Transaction | PGlite, sql: string, params: unknown[] = []): Promise<number | undefined> {
-  return savepoint(tx, async () => {
-    const res = await tx.query<{ n: number }>(sql, params);
-    return res.rows[0]?.n ?? 0;
-  }, () => undefined);
+async function count(tx: Transaction, sql: string, params: unknown[] = []): Promise<number | undefined> {
+  return savepoint(
+    tx,
+    async () => {
+      const res = await tx.query<{ n: number }>(sql, params);
+      return res.rows[0]?.n ?? 0;
+    },
+    () => undefined,
+  );
 }
 
 /**
@@ -170,7 +188,7 @@ async function affected(tx: Transaction, sql: string, params: unknown[]): Promis
 }
 
 async function savepoint<T>(
-  tx: Transaction | PGlite,
+  tx: Transaction,
   fn: () => Promise<T>,
   onError: (code: string | undefined) => T,
 ): Promise<T> {
@@ -183,4 +201,55 @@ async function savepoint<T>(
     await tx.exec("rollback to savepoint preflight_probe");
     return onError((error as { code?: string }).code);
   }
+}
+
+export type LeakKind = "read" | "write" | "delete" | "anon";
+
+/**
+ * The policies that, dropped one at a time inside a transaction that is rolled back, make the leak go away.
+ * Empty when no single policy is responsible (two bad policies, say) or the relation can't be traced by key.
+ */
+export async function culprits(
+  db: PGlite,
+  path: TenantPath,
+  kind: LeakKind,
+  me: DbUser | undefined,
+  otherTenant: string | undefined,
+  policyNames: string[],
+): Promise<string[]> {
+  const r = path.relation;
+  const owners = ownershipQuery(path);
+  if (!owners || r.kind !== "table") return [];
+  const rows = (await db.query<{ k: string; tenant: string }>(owners)).rows;
+  const keys =
+    kind === "anon"
+      ? rows.map((row) => row.k)
+      : rows.filter((row) => row.tenant === otherTenant).map((row) => row.k);
+  if (keys.length === 0) return [];
+  const where = `${keyExpr("t", r)} = any($1::text[])`;
+  const pk = ident(r.primaryKey[0]!);
+  const statement = {
+    read: `select count(*)::int as n from ${quote(r)} t where ${where}`,
+    anon: `select count(*)::int as n from ${quote(r)} t where ${where}`,
+    write: `update ${quote(r)} t set ${pk} = t.${pk} where ${where}`,
+    delete: `delete from ${quote(r)} t where ${where}`,
+  }[kind];
+  const jwt = kind === "anon" || !me ? { role: "anon" } : claims(me);
+
+  const out: string[] = [];
+  for (const name of policyNames) {
+    let reached = 0;
+    await db.transaction(async (tx) => {
+      await tx.exec(`drop policy ${ident(name)} on ${quote(r)}`);
+      await tx.exec(`set local role ${jwt.role === "anon" ? "anon" : "authenticated"}`);
+      await tx.query(`select set_config('request.jwt.claims', $1, true)`, [JSON.stringify(jwt)]);
+      reached =
+        kind === "read" || kind === "anon"
+          ? ((await count(tx, statement, [keys])) ?? 0)
+          : await affected(tx, statement, [keys]);
+      await tx.rollback();
+    });
+    if (reached === 0) out.push(name);
+  }
+  return out;
 }
