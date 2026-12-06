@@ -1,0 +1,39 @@
+# Every flaw planted in the flawed build, and the finding that should report it.
+# CI fails if a flaw is missed, if anything else is reported, or if the fixed build reports anything.
+flaws:
+  - id: D1
+    rule: db/rls-disabled
+    target: public.payments
+    note: RLS switched off on payments during a CSV import.
+  - id: D2
+    rule: db/policy-allows-all
+    target: public.properties policy "Anyone can read properties"
+    note: A `using (true)` select policy for a public listings page.
+  - id: D3
+    rule: db/policy-no-identity
+    target: public.leases policy "Active leases are visible"
+    note: A select policy on status alone, for a dashboard widget.
+  - id: D4
+    rule: db/policy-no-tenant
+    target: public.leases policy "Signed-in users can update leases"
+    note: An update policy that only checks someone is signed in.
+  - id: D5
+    rule: db/cross-tenant-read
+    target: public.tickets
+    note: A membership check not tied to the ticket's org. Only querying as users finds it.
+  - id: D6
+    rule: db/view-bypasses-rls
+    target: public.lease_balances
+    note: The balances view lost security_invoker when it was recreated.
+  - id: D7
+    rule: db/definer-search-path
+    target: public.record_payment(lease uuid, amount integer, method text)
+    note: record_payment lost its pinned search_path.
+  - id: D8
+    rule: db/definer-no-identity
+    target: public.lease_statement(lease uuid)
+    note: lease_statement made security definer, with no check on the caller.
+  - id: D9
+    rule: db/public-bucket
+    target: storage bucket lease-files
+    note: The lease PDF bucket made public for previews.
