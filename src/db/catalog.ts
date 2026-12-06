@@ -15,6 +15,10 @@ export interface Relation {
   authenticated: Privileges;
   /** For views: the tables it reads. */
   reads: number[];
+  /** For views: the query, as Postgres prints it back. */
+  definition: string | null;
+  /** Foreign keys to auth.users, by column: a row's owner. */
+  userColumns: string[];
 }
 
 export interface Privileges {
@@ -85,6 +89,8 @@ export async function readCatalog(db: PGlite, schemas: string[]): Promise<Catalo
     columns: string[];
     pk: string[] | null;
     reads: number[] | null;
+    definition: string | null;
+    user_columns: string[] | null;
   }>(
     `select c.oid::int as oid, n.nspname as schema, c.relname as name, c.relkind as relkind,
             c.relrowsecurity as rls, c.reloptions,
@@ -96,7 +102,12 @@ export async function readCatalog(db: PGlite, schemas: string[]): Promise<Catalo
             array(select distinct d.refobjid::int from pg_rewrite r
                    join pg_depend d on d.objid = r.oid and d.classid = 'pg_rewrite'::regclass
                    join pg_class t on t.oid = d.refobjid
-                   where r.ev_class = c.oid and t.oid <> c.oid and t.relkind in ('r', 'p')) as reads
+                   where r.ev_class = c.oid and t.oid <> c.oid and t.relkind in ('r', 'p')) as reads,
+            case when c.relkind in ('v', 'm') then pg_get_viewdef(c.oid) end as definition,
+            array(select a.attname::text from pg_constraint k
+                   join pg_attribute a on a.attrelid = k.conrelid and a.attnum = k.conkey[1]
+                   where k.conrelid = c.oid and k.contype = 'f' and array_length(k.conkey, 1) = 1
+                     and k.confrelid = to_regclass('auth.users')) as user_columns
        from pg_class c join pg_namespace n on n.oid = c.relnamespace
       where n.nspname = any($1::text[]) and c.relkind in ('r', 'p', 'v', 'm')
       order by n.nspname, c.relname`,
@@ -134,6 +145,8 @@ export async function readCatalog(db: PGlite, schemas: string[]): Promise<Catalo
       anon: pick("anon"),
       authenticated: pick("authenticated"),
       reads: r.reads ?? [],
+      definition: r.definition,
+      userColumns: r.user_columns ?? [],
     });
   }
   const byOid = new Map(relations.map((r) => [r.oid, r]));
@@ -184,15 +197,19 @@ export async function readCatalog(db: PGlite, schemas: string[]): Promise<Catalo
        from pg_proc p
        join pg_namespace n on n.oid = p.pronamespace
        join pg_language l on l.oid = p.prolang
-      where p.prokind = 'f' and n.nspname <> all($1::text[]) and n.nspname not like 'pg\\_%'`,
+      where p.prokind = 'f' and n.nspname <> all($1::text[]) and n.nspname not like 'pg\\_%'
+        and not exists (select 1 from pg_depend d where d.objid = p.oid and d.deptype = 'e')`,
     [SYSTEM_SCHEMAS],
   );
 
   let buckets: Bucket[] = [];
   const hasBuckets = await db.query(`select to_regclass('storage.buckets') is not null as ok`);
   if ((hasBuckets.rows[0] as { ok: boolean } | undefined)?.ok) {
-    buckets = (await db.query<Bucket>(`select id, name, coalesce(public, false) as public from storage.buckets order by id`))
-      .rows;
+    buckets = (
+      await db.query<Bucket>(
+        `select id, name, coalesce(public, false) as public from storage.buckets order by id`,
+      )
+    ).rows;
   }
 
   return {

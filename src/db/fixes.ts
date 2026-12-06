@@ -1,0 +1,98 @@
+import type { Catalog, Func, Policy, Relation } from "./catalog.ts";
+import { ident, quote, type TenantPath } from "./tenancy.ts";
+
+/** A table that ties users to tenants: it has a tenant column and a foreign key to auth.users. */
+export interface Membership {
+  relation: Relation;
+  tenantColumn: string;
+  userColumn: string;
+}
+
+/**
+ * Picks the membership table. Other tables can have both columns too (tickets.created_by), so a name like
+ * memberships or team_members wins, then the narrowest table.
+ */
+export function findMembership(
+  catalog: Catalog,
+  tenantColumns: string[],
+  schemas: string[],
+): Membership | undefined {
+  const candidates: (Membership & { score: number })[] = [];
+  for (const r of catalog.relations) {
+    if (r.kind !== "table" || !schemas.includes(r.schema)) continue;
+    const tenantColumn = tenantColumns.find((c) => r.columns.includes(c));
+    const userColumn = r.userColumns[0];
+    if (!tenantColumn || !userColumn) continue;
+    const named = /member|membership|seat|role/i.test(r.name) ? -100 : 0;
+    candidates.push({ relation: r, tenantColumn, userColumn, score: named + r.columns.length });
+  }
+  candidates.sort((a, b) => a.score - b.score);
+  const best = candidates[0];
+  return best && { relation: best.relation, tenantColumn: best.tenantColumn, userColumn: best.userColumn };
+}
+
+/**
+ * The condition a policy on this relation should use, written against the schema preflight found:
+ * through the membership table when there is one, the row's own user column otherwise, and a JWT claim
+ * as a last resort.
+ */
+export function tenantCondition(path: TenantPath, membership: Membership | undefined): string {
+  const r = path.relation;
+  const self = r.name;
+  const mine = membership
+    ? `(select ${ident(membership.tenantColumn)} from ${quote(membership.relation)} where ${ident(membership.userColumn)} = (select auth.uid()))`
+    : `((select auth.jwt() -> 'app_metadata' ->> 'org_id')::uuid)`;
+  const isIn = membership ? "in" : "=";
+
+  if (membership && membership.relation.oid === r.oid) {
+    return `${ident(membership.userColumn)} = (select auth.uid())`;
+  }
+  if (path.hops.length === 0) {
+    if (!membership && r.userColumns[0]) return `${ident(r.userColumns[0])} = (select auth.uid())`;
+    return `${ident(path.column)} ${isIn} ${mine}`;
+  }
+  // Child table: walk the foreign keys up to the table that holds the tenant.
+  const joins = path.hops.map((h, i) => ({ alias: `t${i + 1}`, h }));
+  const last = joins[joins.length - 1]!;
+  const from = joins.map((j) => `${quote(j.h.to)} ${j.alias}`).join(", ");
+  const links = joins.map((j, i) => {
+    const prev = i === 0 ? ident(self) : joins[i - 1]!.alias;
+    return `${j.alias}.${ident(j.h.refColumn)} = ${prev}.${ident(j.h.column)}`;
+  });
+  return `exists (\n    select 1 from ${from}\n    where ${links.join("\n      and ")}\n      and ${last.alias}.${ident(path.column)} ${isIn} ${mine}\n  )`;
+}
+
+const COMMAND_CLAUSE: Record<Policy["cmd"], "using" | "check" | "both"> = {
+  SELECT: "using",
+  DELETE: "using",
+  INSERT: "check",
+  UPDATE: "both",
+  ALL: "both",
+};
+
+/** A complete `create policy` statement scoped to the caller's tenant. */
+export function tenantPolicy(
+  path: TenantPath,
+  membership: Membership | undefined,
+  cmd: Policy["cmd"],
+  name?: string,
+): string {
+  const cond = tenantCondition(path, membership);
+  const label = name ?? `${path.relation.name}: own tenant (${cmd.toLowerCase()})`;
+  const clause = COMMAND_CLAUSE[cmd];
+  const parts = [
+    `create policy ${ident(label)} on ${quote(path.relation)}`,
+    `  for ${cmd.toLowerCase()} to authenticated`,
+  ];
+  if (clause === "using" || clause === "both") parts.push(`  using (${cond})`);
+  if (clause === "check" || clause === "both") parts.push(`  with check (${cond})`);
+  return parts.join("\n") + ";";
+}
+
+export function dropPolicy(policy: Policy, table: Relation): string {
+  return `drop policy ${ident(policy.name)} on ${quote(table)};`;
+}
+
+export function funcSignature(f: Func): string {
+  return `${ident(f.schema)}.${ident(f.name)}(${f.args})`;
+}

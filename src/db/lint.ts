@@ -1,0 +1,302 @@
+import { finding, type Finding } from "../findings.ts";
+import { qualified, type Catalog, type Policy, type Relation } from "./catalog.ts";
+import { dropPolicy, funcSignature, tenantPolicy, type Membership } from "./fixes.ts";
+import type { IdentityAnalyzer } from "./identity.ts";
+import type { SqlFile } from "./load.ts";
+import { locate } from "./locate.ts";
+import { quote, type TenantPath } from "./tenancy.ts";
+
+export interface LintContext {
+  catalog: Catalog;
+  identity: IdentityAnalyzer;
+  paths: Map<number, TenantPath>;
+  membership: Membership | undefined;
+  files: SqlFile[];
+  /** Schemas the Data API exposes. */
+  schemas: string[];
+}
+
+/** A static finding plus what it covers, so probe results on the same relation can be attached to it. */
+export interface LintFinding {
+  finding: Finding;
+  relation?: Relation;
+  /** Which probe observations this finding explains. */
+  covers: ("read" | "write" | "delete" | "anon")[];
+}
+
+const API_ROLES = new Set(["public", "anon", "authenticated"]);
+
+/** Every catalog rule. None of these need test users: they read the schema the migrations built. */
+export function lint(ctx: LintContext): LintFinding[] {
+  return [...tables(ctx), ...policies(ctx), ...views(ctx), ...functions(ctx), ...buckets(ctx)];
+}
+
+function tables(ctx: LintContext): LintFinding[] {
+  const out: LintFinding[] = [];
+  for (const r of ctx.catalog.relations) {
+    if (r.kind !== "table" || r.rls) continue;
+    const roles = grantsSummary(r);
+    if (!roles) continue; // No API role can reach it.
+    const path = ctx.paths.get(r.oid);
+    const fix = [`alter table ${quote(r)} enable row level security;`];
+    if (path) fix.push(tenantPolicy(path, ctx.membership, "ALL"));
+    out.push({
+      relation: r,
+      covers: ["read", "write", "delete", "anon"],
+      finding: finding({
+        rule: "db/rls-disabled",
+        title: `${qualified(r)} has row-level security turned off, and ${roles}`,
+        target: qualified(r),
+        detail: path
+          ? `Rows belong to a tenant through ${describeOwner(path)}, but nothing filters them by tenant.`
+          : "Every row is visible to every API role that has a grant on it.",
+        evidence: [
+          {
+            label: "Catalog",
+            sent: `select relrowsecurity from pg_class where oid = '${quote(r)}'::regclass;`,
+            received: "false",
+          },
+        ],
+        repro: `select relname, relrowsecurity from pg_class where oid = '${quote(r)}'::regclass;`,
+        fix: fix.join("\n\n"),
+        location: locate(ctx.files, "rls-off", r.name) ?? locate(ctx.files, "table", r.name),
+      }),
+    });
+  }
+  return out;
+}
+
+function policies(ctx: LintContext): LintFinding[] {
+  const out: LintFinding[] = [];
+  for (const p of ctx.catalog.policies) {
+    const table = ctx.catalog.byOid.get(p.table);
+    if (!table || !table.rls || !p.permissive) continue; // Restrictive policies only narrow access.
+    if (!p.roles.some((role) => API_ROLES.has(role))) continue;
+    const path = ctx.paths.get(table.oid);
+    if (!path) continue; // Not tenant data (a lookup table, say); `true` can be right there.
+
+    const exprs = [p.qual, p.withCheck].filter((e): e is string => e !== null);
+    const allowsAll = exprs.some((e) => isTrue(e));
+    const uses = exprs.map((e) => ctx.identity.expression(e));
+    const label = policyLabel(p, table);
+    const where = `${p.cmd === "ALL" ? "all commands" : p.cmd.toLowerCase()} on ${qualified(table)}, for ${p.roles.join(", ")}`;
+    const base = {
+      target: label,
+      evidence: [{ label: "Policy", sent: policySql(p, table) }],
+      repro: `select policyname, roles, cmd, qual, with_check from pg_policies\n where schemaname = '${table.schema}' and tablename = '${table.name}' and policyname = '${p.name.replace(/'/g, "''")}';`,
+      fix: `${dropPolicy(p, table)}\n\n${tenantPolicy(path, ctx.membership, p.cmd)}`,
+      location: locate(ctx.files, "policy", p.name, table.name),
+    };
+    const covers = coversFor(p);
+
+    if (allowsAll) {
+      out.push({
+        relation: table,
+        covers: p.roles.some((r) => r === "public" || r === "anon") ? [...covers, "anon"] : covers,
+        finding: finding({
+          ...base,
+          rule: "db/policy-allows-all",
+          title: `Policy "${p.name}" allows every row (${where})`,
+          detail: `Its condition is \`true\`, so it passes rows of every tenant. Permissive policies are OR'ed together, so this one opens the table whatever the others say.`,
+        }),
+      });
+    } else if (uses.every((u) => u === "none")) {
+      out.push({
+        relation: table,
+        covers,
+        finding: finding({
+          ...base,
+          rule: "db/policy-no-identity",
+          title: `Policy "${p.name}" never checks who is asking (${where})`,
+          detail: `Its condition, \`${exprs.join(" / ")}\`, doesn't use auth.uid() or the JWT, directly or through a function it calls, so it passes the same rows for every user of every tenant.`,
+        }),
+      });
+    } else if (!uses.includes("checks")) {
+      out.push({
+        relation: table,
+        covers,
+        finding: finding({
+          ...base,
+          rule: "db/policy-no-tenant",
+          title: `Policy "${p.name}" checks that someone is signed in, not which tenant they're in (${where})`,
+          detail: `Its condition, \`${exprs.join(" / ")}\`, passes any signed-in user. Rows here belong to a tenant through ${describeOwner(path)}.`,
+        }),
+      });
+    }
+  }
+  return out;
+}
+
+function views(ctx: LintContext): LintFinding[] {
+  const out: LintFinding[] = [];
+  for (const v of ctx.catalog.relations) {
+    if (v.kind !== "view" || v.securityInvoker || !ctx.schemas.includes(v.schema)) continue;
+    if (!v.anon.select && !v.authenticated.select) continue;
+    const protectedTables = v.reads
+      .map((oid) => ctx.catalog.byOid.get(oid))
+      .filter((t): t is Relation => !!t?.rls);
+    if (protectedTables.length === 0) continue; // Tables without RLS are reported on their own.
+    if (v.definition && ctx.identity.expression(v.definition) === "checks") continue; // It filters by caller itself.
+    out.push({
+      relation: v,
+      covers: ["read", "anon"],
+      finding: finding({
+        rule: "db/view-bypasses-rls",
+        title: `View ${qualified(v)} reads ${protectedTables.map((t) => t.name).join(", ")} with its owner's rights`,
+        target: qualified(v),
+        detail: `The view has no security_invoker option, so it runs as its owner, who isn't subject to the row-level security on ${protectedTables
+          .map(qualified)
+          .join(", ")}. Every API role with select on the view sees every tenant's rows through it.`,
+        evidence: [
+          {
+            label: "View options",
+            sent: `select reloptions from pg_class where oid = '${quote(v)}'::regclass;`,
+            received: "null (no security_invoker)",
+          },
+        ],
+        repro: `select reloptions from pg_class where oid = '${quote(v)}'::regclass;`,
+        fix: `alter view ${quote(v)} set (security_invoker = true);`,
+        location: locate(ctx.files, "view", v.name),
+      }),
+    });
+  }
+  return out;
+}
+
+function functions(ctx: LintContext): LintFinding[] {
+  const out: LintFinding[] = [];
+  for (const f of ctx.catalog.functions) {
+    if (!f.securityDefiner || f.schema === "auth") continue;
+    const sig = funcSignature(f);
+    const location = locate(ctx.files, "function", f.name);
+    if (!f.fixedSearchPath) {
+      out.push({
+        covers: [],
+        finding: finding({
+          rule: "db/definer-search-path",
+          title: `Security definer function ${f.schema}.${f.name}(${f.args}) has no fixed search_path`,
+          target: `${f.schema}.${f.name}(${f.args})`,
+          detail: `It runs with its owner's rights but looks up unqualified names through the caller's search_path.${
+            f.anonExecute || f.authenticatedExecute ? " API roles can execute it." : ""
+          }`,
+          evidence: [
+            {
+              label: "Function config",
+              sent: `select proconfig from pg_proc where oid = '${sig}'::regprocedure;`,
+              received: "null (no search_path)",
+            },
+          ],
+          repro: `select proconfig from pg_proc where oid = '${sig}'::regprocedure;`,
+          fix: `alter function ${sig} set search_path = '';\n-- then schema-qualify every table and function it uses (public.leases, auth.uid()).`,
+          location,
+        }),
+      });
+    }
+    const callable = ctx.schemas.includes(f.schema) && (f.anonExecute || f.authenticatedExecute);
+    if (callable && !f.returnsTrigger && ctx.identity.func(f) !== "checks") {
+      const who = [f.anonExecute && "anon", f.authenticatedExecute && "authenticated"]
+        .filter(Boolean)
+        .join(" and ");
+      out.push({
+        covers: [],
+        finding: finding({
+          rule: "db/definer-no-identity",
+          title: `${f.schema}.${f.name}(${f.args}) bypasses row-level security and never checks the caller`,
+          target: `${f.schema}.${f.name}(${f.args})`,
+          detail: `It is security definer, ${who} can call it through the Data API (POST /rest/v1/rpc/${f.name}), and nothing in its body, or in the functions it calls, compares auth.uid() or the JWT with the rows it touches.`,
+          evidence: [{ label: "Function body", sent: f.body.trim().slice(0, 600) }],
+          repro: `select prosecdef, has_function_privilege('authenticated', '${sig}'::regprocedure, 'execute')\n  from pg_proc where oid = '${sig}'::regprocedure;`,
+          fix: [
+            `-- Either let row-level security apply to the caller:`,
+            `alter function ${sig} security invoker;`,
+            `-- or keep definer rights, check membership first, and take it away from roles that shouldn't call it:`,
+            `revoke execute on function ${sig} from anon, public;`,
+          ].join("\n"),
+          location,
+        }),
+      });
+    }
+  }
+  return out;
+}
+
+function buckets(ctx: LintContext): LintFinding[] {
+  return ctx.catalog.buckets
+    .filter((b) => b.public)
+    .map((b) => ({
+      covers: [],
+      finding: finding({
+        rule: "db/public-bucket",
+        title: `Storage bucket "${b.id}" is public`,
+        target: `storage bucket ${b.id}`,
+        detail:
+          "Files in a public bucket are served from /storage/v1/object/public/ to anyone who has the URL, without a token, and storage.objects policies don't apply to those downloads.",
+        evidence: [
+          {
+            label: "Bucket",
+            sent: `select id, public from storage.buckets where id = '${b.id}';`,
+            received: "public = true",
+          },
+        ],
+        repro: `select id, public from storage.buckets where id = '${b.id}';`,
+        fix: `update storage.buckets set public = false where id = '${b.id}';\n-- then serve files with signed URLs, and add storage.objects policies that check the tenant folder.`,
+        location: locate(ctx.files, "bucket", b.id),
+      }),
+    }));
+}
+
+export function policyLabel(p: Policy, table: Relation): string {
+  return `${qualified(table)} policy "${p.name}"`;
+}
+
+function policySql(p: Policy, table: Relation): string {
+  const lines = [
+    `create policy "${p.name}" on ${quote(table)}`,
+    `  for ${p.cmd.toLowerCase()} to ${p.roles.join(", ")}`,
+  ];
+  if (p.qual) lines.push(`  using ${wrap(p.qual)}`);
+  if (p.withCheck) lines.push(`  with check ${wrap(p.withCheck)}`);
+  return lines.join("\n") + ";";
+}
+
+function wrap(expr: string): string {
+  return expr.startsWith("(") && expr.endsWith(")") ? expr : `(${expr})`;
+}
+
+function coversFor(p: Policy): LintFinding["covers"] {
+  switch (p.cmd) {
+    case "SELECT":
+      return ["read"];
+    case "UPDATE":
+    case "INSERT":
+      return ["write"];
+    case "DELETE":
+      return ["delete"];
+    case "ALL":
+      return ["read", "write", "delete"];
+  }
+}
+
+function isTrue(expr: string): boolean {
+  return expr.replace(/[()\s]/g, "").toLowerCase() === "true";
+}
+
+function grantsSummary(r: Relation): string | undefined {
+  const parts: string[] = [];
+  for (const role of ["anon", "authenticated"] as const) {
+    const p = r[role];
+    const privs = (["select", "insert", "update", "delete"] as const).filter((k) => p[k]);
+    if (privs.length === 4) parts.push(`${role} can read and write it`);
+    else if (privs.length > 0) parts.push(`${role} has ${privs.join(", ")}`);
+  }
+  return parts.length > 0 ? parts.join("; ") : undefined;
+}
+
+export function describeOwner(path: TenantPath): string {
+  if (path.root) return `its own ${path.column} (it is the tenant table)`;
+  if (path.hops.length === 0) return path.column;
+  return (
+    path.hops.map((h) => `${h.from.name}.${h.column}`).join(" → ") +
+    ` → ${path.hops[path.hops.length - 1]!.to.name}.${path.column}`
+  );
+}
