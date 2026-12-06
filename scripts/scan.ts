@@ -16,9 +16,11 @@ import { passed, readExpected, score } from "../src/scorecard.ts";
 const example = "examples/rent-ledger";
 const expected = readExpected(join(example, "expected.yaml"));
 let failed = false;
+const summary: string[] = [];
 
 for (const build of ["flawed", "fixed"] as const) {
-  const server = await startRentLedger({ flawed: build === "flawed" });
+  // The port `npm run rent-ledger` uses, so the repro lines in the published reports work as printed.
+  const server = await startRentLedger({ flawed: build === "flawed", port: 4317 });
   try {
     const config = loadConfig(join(example, build === "flawed" ? "preflight.flawed.yml" : "preflight.yml"), {
       ...process.env,
@@ -28,6 +30,11 @@ for (const build of ["flawed", "fixed"] as const) {
     const card = score(allFindings(report), build === "flawed" ? expected : { ...expected, flaws: [] });
     console.log(`\n=== ${build} build ===\n${toText(report, build === "flawed" ? card : undefined)}`);
     writeReports(join("reports", `rent-ledger-${build}`), report, build === "flawed" ? card : undefined);
+    summary.push(
+      build === "flawed"
+        ? `flawed build ${card.found.length} of ${card.found.length + card.missed.length} found, ${card.unexpected.length} unexpected`
+        : `fixed build ${card.unexpected.length === 0 ? "clean" : `${card.unexpected.length} findings`}`,
+    );
     if (!passed(card)) {
       failed = true;
       for (const m of card.missed) console.log(`MISSED ${m.id}: ${m.rule} ${m.target}`);
@@ -38,7 +45,5 @@ for (const build of ["flawed", "fixed"] as const) {
   }
 }
 
-console.log(
-  failed ? "\nscan: FAILED" : "\nscan: flawed build 17 of 17 found, 0 unexpected; fixed build clean",
-);
+console.log(`\nscan: ${failed ? "FAILED: " : ""}${summary.join("; ")}`);
 process.exitCode = failed ? 1 : 0;
