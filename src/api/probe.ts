@@ -174,9 +174,11 @@ class Run {
         if (!call.ok) continue;
         const leaked = bSecrets.filter((s) => call.text.includes(s));
         if (leaked.length > 0) {
+          const what = leaked.length > 1 ? "password and token" : "credentials";
           this.report("api/credential-exposed", call, as, undefined, [
             {
-              label: `Tenant B's ${leaked.length > 1 ? "password and token" : "credentials"} appear in the response`,
+              label: `${who(as)}: ${call.route}. The response contains tenant B's ${what}, blanked here`,
+              sent: this.redact(call.sent),
               received: this.summary(call),
             },
           ]);
@@ -254,7 +256,7 @@ class Run {
           ]);
         } else {
           this.notes.push(
-            `${route} returned ${res.call.status} to ${who(as).toLowerCase()} but changed nothing B can see.`,
+            `${route} returned ${res.call.status} ${whom(as)} but changed nothing tenant B can see.`,
           );
         }
       }
@@ -362,7 +364,9 @@ class Run {
         ]);
       }
     }
-    this.cover(r, { check: "delete as tenant A, signed out and as a read-only member" });
+    this.cover(r, {
+      check: `delete as tenant A and signed out${this.viewer && !r.self ? ", and as a read-only member" : ""}`,
+    });
   }
 
   private async privilegeFields(): Promise<void> {
@@ -614,6 +618,11 @@ function topoSort(resources: ResourceSpec[]): ResourceSpec[] {
   };
   for (const r of resources) visit(r, new Set());
   return out;
+}
+
+/** "signed out", "to tenant A": for notes. */
+function whom(as: Session | null): string {
+  return as ? `to ${who(as).replace(/^As /, "")}` : "signed out";
 }
 
 function who(as: Session | null): string {
