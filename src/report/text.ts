@@ -31,7 +31,7 @@ export function toText(report: RunReport, card?: Scorecard): string {
       .join(", ");
     out.push(dim(`preflight ${r.kind}: ${stats}`));
   }
-  out.push("");
+  if (findings.length > 0) out.push("");
   for (const f of findings) {
     const where = f.location ? dim(`  ${f.location.file}:${f.location.line}`) : "";
     const tag = f.accepted ? dim("ACCEPTED".padEnd(9)) : SEV[f.severity](f.severity.toUpperCase().padEnd(9));
