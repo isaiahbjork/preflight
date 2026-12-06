@@ -64,7 +64,7 @@ for (const build of ["flawed", "fixed"] as const) {
     }
 
     it("deletes every canary it created and leaves the app's own rows as they were", async () => {
-      expect(result.stats["canaries cleaned up"]).toBe(result.stats["canary records"]);
+      expect(result.stats["canaries deleted"]).toBe(result.stats["canary records"]);
       const after = await snapshot(server.db);
       for (const t of TABLES) {
         expect(after[t], t).toEqual(expect.arrayContaining(before[t]!));

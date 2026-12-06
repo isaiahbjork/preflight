@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { resolve as resolvePath } from "node:path";
 import type { ApiConfig } from "../config.ts";
 import type { Guard } from "../guard.ts";
+import { redactValue, SECRET_FIELD } from "../redact.ts";
 import {
   operations,
   readOpenApi,
@@ -25,6 +26,8 @@ export class HttpTarget implements TenantTarget {
   private readonly cfg: ApiConfig;
   private readonly guard: Guard;
   private readonly api: Map<string, ApiResource>;
+  /** The parent ids each created record was made under, to fill nested paths. */
+  private readonly parentsOf = new Map<string, Record<string, string>>();
 
   constructor(cfg: ApiConfig, baseDir: string, guard: Guard) {
     this.cfg = cfg;
@@ -118,9 +121,9 @@ export class HttpTarget implements TenantTarget {
   async create(as: Session | null, resource: string, input: CreateInput) {
     const r = this.resource(resource);
     const route = r.routes.create!;
-    const params = r.parent ? { [r.parent.param]: input.parents[r.parent.resource] ?? "" } : {};
+    const params = pathParams(route, r.name, undefined, input.parents);
     const body = this.createBody(r, route, input);
-    const call = await this.send(as, route, params, body);
+    const call = await this.send(as, route, params, body, r.parent?.resource);
     // "body.book_title": the id is a field the request set, for APIs that answer with a bare "created".
     const idPath = this.cfg.resources[resource]?.id;
     const id = idPath?.startsWith("body.")
@@ -128,11 +131,16 @@ export class HttpTarget implements TenantTarget {
       : idPath
         ? pick(call.body, idPath)
         : (pick(call.body, "id") ?? pick(call.body, "data.id"));
-    return {
-      call,
-      id: call.ok && id !== undefined && id !== null ? String(id) : undefined,
-      marked: JSON.stringify(body).includes(input.marker),
-    };
+    const created = call.ok && id !== undefined && id !== null ? String(id) : undefined;
+    if (created) {
+      this.parentsOf.set(`${r.name}\0${created}`, input.parents);
+      // Each route that names the new record, with its parents filled in, is the only place it may be written.
+      for (const item of [r.routes.update, r.routes.delete, ...r.extraWrites]) {
+        if (item)
+          this.guard.addCanary(created, { resource: r.name, values: this.itemValues(r, item, created) });
+      }
+    }
+    return { call, id: created, marked: JSON.stringify(body).includes(input.marker) };
   }
 
   read(as: Session | null, resource: string, id: string, route?: string): Promise<Call> {
@@ -144,8 +152,7 @@ export class HttpTarget implements TenantTarget {
 
   list(as: Session | null, resource: string, parents: Record<string, string>): Promise<Call> {
     const r = this.resource(resource);
-    const params = r.parent ? { [r.parent.param]: parents[r.parent.resource] ?? "" } : {};
-    return this.send(as, r.routes.list!, params);
+    return this.send(as, r.routes.list!, pathParams(r.routes.list!, r.name, undefined, parents));
   }
 
   async update(
@@ -173,13 +180,19 @@ export class HttpTarget implements TenantTarget {
       route === r.routes.update && route.method === "PUT"
         ? this.createBody(r, r.routes.create ?? route, { marker, parents: {} })
         : {};
-    const call = await this.send(as, route, this.itemParams(r, route, id), { ...base, [field]: value });
+    const call = await this.send(
+      as,
+      route,
+      this.itemParams(r, route, id),
+      { ...base, [field]: value },
+      r.name,
+    );
     return { call, kind, field, value };
   }
 
   remove(as: Session | null, resource: string, id: string): Promise<Call> {
     const r = this.resource(resource);
-    return this.send(as, r.routes.delete!, this.itemParams(r, r.routes.delete!, id));
+    return this.send(as, r.routes.delete!, this.itemParams(r, r.routes.delete!, id), undefined, r.name);
   }
 
   async signUpWith(fields: Record<string, unknown>, marker: string) {
@@ -223,9 +236,13 @@ export class HttpTarget implements TenantTarget {
     return {};
   }
 
+  /** A record's path parameters: its own id, and the ids of the parents it was created under. */
   private itemParams(r: ApiResource, route: Route, id: string): Record<string, string> {
-    const names = [...route.path.matchAll(/\{([^}]+)\}/g)].map((m) => m[1]!);
-    return Object.fromEntries(names.map((n) => [n, id]));
+    return pathParams(route, r.name, id, this.parentsOf.get(`${r.name}\0${id}`) ?? {});
+  }
+
+  private itemValues(r: ApiResource, route: Route, id: string): string[] {
+    return Object.values(this.itemParams(r, route, id));
   }
 
   private createBody(r: ApiResource, route: Route, input: CreateInput): Record<string, unknown> {
@@ -256,12 +273,16 @@ export class HttpTarget implements TenantTarget {
     );
   }
 
-  /** Sends one request through the guard. `route` is a Route or a "METHOD /path" line from the config. */
+  /**
+   * Sends one request through the guard. `route` is a Route or a "METHOD /path" line from the config.
+   * `owner` is the resource whose record the path values name, for the guard's write check.
+   */
   private async send(
     as: Session | null,
     route: Route | string,
     params: Record<string, string>,
     body?: unknown,
+    owner?: string,
   ): Promise<Call> {
     const [method, template] =
       typeof route === "string" ? (route.split(" ") as [string, string]) : [route.method, route.path];
@@ -272,7 +293,7 @@ export class HttpTarget implements TenantTarget {
     const url = this.cfg.base_url.replace(/\/$/, "") + path;
     this.guard.checkUrl(url);
     const isAuthRoute = typeof route === "string";
-    if (!isAuthRoute) this.guard.checkWrite(method, values);
+    if (!isAuthRoute) this.guard.checkWrite(method, values, owner);
 
     const headers: Record<string, string> = { accept: "application/json" };
     if (body !== undefined) headers["content-type"] = "application/json";
@@ -301,7 +322,7 @@ export class HttpTarget implements TenantTarget {
     } catch {
       // Not JSON; keep the text.
     }
-    const shownBody = redact(body);
+    const shownBody = redactValue(body);
     return {
       route: `${method} ${template}`,
       status: res.status,
@@ -316,9 +337,10 @@ export class HttpTarget implements TenantTarget {
   private curl(method: string, url: string, as: Session | null, body: unknown): string {
     const parts = [`curl -i -X ${method} '${url}'`];
     if (as) {
+      // Double quotes, so the shell expands $TOKEN_A; everything else in the header is escaped.
       const token = `$TOKEN_${as.label.toUpperCase()}`;
       for (const [k, v] of Object.entries(this.cfg.auth.header))
-        parts.push(`-H '${k}: ${v.replace("{{token}}", token)}'`);
+        parts.push(`-H "${`${k}: ${v}`.replace(/["\\`$]/g, "\\$&").replace("{{token}}", token)}"`);
     }
     if (body !== undefined)
       parts.push(`-H 'content-type: application/json' -d '${JSON.stringify(body).replace(/'/g, "'\\''")}'`);
@@ -335,8 +357,28 @@ export function markerField(schema: JsonSchema | undefined): string | undefined 
   return (preferred ?? props.find(([k]) => !/(_id|Id|email|url|password|token)$/.test(k)))?.[0];
 }
 
-/** Field names whose values are credentials: never shown, and set only to confirm a password change. */
-const SECRET_FIELD = /pass(word)?|secret|token|api_?key/i;
+const VERSION_SEGMENT = /^v\d+(\.\d+)?$/i;
+
+/**
+ * Fills a route's path parameters. Each parameter names a record of the collection just before it:
+ * /projects/{projectId}/tasks/{taskId} takes the project from `parents` and the task from `id`.
+ */
+export function pathParams(
+  route: Route,
+  resource: string,
+  id: string | undefined,
+  parents: Record<string, string>,
+): Record<string, string> {
+  const segments = route.path.split("/").filter((s) => s && !VERSION_SEGMENT.test(s));
+  const out: Record<string, string> = {};
+  segments.forEach((segment, i) => {
+    const param = /^\{(.+)\}$/.exec(segment)?.[1];
+    if (!param) return;
+    const collection = segments[i - 1] ?? "";
+    out[param] = (collection === resource ? id : parents[collection]) ?? "";
+  });
+  return out;
+}
 
 /** A value for a required field: an email or text field carries the marker only if it's the marker field. */
 function sampleValue(s: JsonSchema, marker: string, filler: string): unknown {
@@ -390,10 +432,4 @@ export function fill(
     return v;
   };
   return one(template) as Record<string, unknown>;
-}
-
-/** Login and sign-up bodies are shown with passwords and secrets blanked. */
-function redact(body: unknown): unknown {
-  if (!body || typeof body !== "object") return body;
-  return Object.fromEntries(Object.entries(body).map(([k, v]) => [k, SECRET_FIELD.test(k) ? "********" : v]));
 }

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { finding, type CoverageItem, type Evidence, type Finding, type ProbeResult } from "../findings.ts";
 import type { Guard } from "../guard.ts";
+import { scrub } from "../redact.ts";
 import type { RuleId } from "../rules.ts";
 import { singular } from "./openapi.ts";
 import { contains, type Call, type ResourceSpec, type Session, type TenantTarget } from "./target.ts";
@@ -32,15 +33,24 @@ interface Canary {
  * The cross-tenant probe. Tenant B creates canary records through its own session; tenant A, a signed-out
  * caller and a read-only member then try to reach them. A finding means foreign data actually came back
  * or a change actually landed, confirmed through the owner's own read (or, for a password, by signing in
- * with it). Only canaries are ever written to, and they are deleted at the end.
+ * with it). Only canaries are ever written to, and they are deleted at the end, even when the run stops
+ * early: the error then says what cleanup did.
  */
 export async function probeTenants(target: TenantTarget, opts: TenantProbeOptions): Promise<ProbeResult> {
   const run = new Run(target, opts);
+  let failure: unknown;
   try {
     await run.all();
-  } finally {
-    await run.cleanup();
+  } catch (error) {
+    failure = error;
   }
+  const left = await run.cleanup();
+  if (failure instanceof Error) {
+    failure.message += left
+      ? `\n${left}`
+      : `\nThe run stopped early; ${run.cleaned()} it had created ${run.cleaned() === 1 ? "was" : "were"} deleted.`;
+  }
+  if (failure) throw failure;
   return run.result();
 }
 
@@ -93,7 +103,7 @@ class Run {
 
   private async signIn(label: string): Promise<Session> {
     const s = await this.target.signIn(label);
-    for (const secret of s.secrets) if (secret.length >= 6) this.secrets.add(secret);
+    for (const secret of s.secrets) if (secret.length >= 4) this.secrets.add(secret);
     return s;
   }
 
@@ -178,8 +188,8 @@ class Run {
           this.report("api/credential-exposed", call, as, undefined, [
             {
               label: `${who(as)}: ${call.route}. The response contains tenant B's ${what}, blanked here`,
-              sent: this.redact(call.sent),
-              received: this.summary(call),
+              sent: call.sent,
+              received: this.summary(call, { secrets: leaked }),
             },
           ]);
         }
@@ -342,7 +352,7 @@ class Run {
         const call = await this.target.remove(as, r.name, theirs.id);
         if (!call.ok) continue;
         const check = r.ops.read ? await this.target.read(this.b, r.name, theirs.id) : undefined;
-        if (check && !check.ok) {
+        if (check && isGone(check)) {
           this.markGone(theirs);
           this.report(rule, call, as, theirs, [
             this.createdEvidence(theirs),
@@ -356,7 +366,7 @@ class Run {
     if (this.viewer && mine && !r.self) {
       const call = await this.target.remove(this.viewer, r.name, mine.id);
       const check = call.ok && r.ops.read ? await this.target.read(this.a, r.name, mine.id) : undefined;
-      if (check && !check.ok) {
+      if (check && isGone(check)) {
         this.markGone(mine);
         this.report("api/role-not-enforced", call, this.viewer, mine, [
           { label: "As tenant A's read-only member: delete", sent: call.sent, received: this.summary(call) },
@@ -406,28 +416,33 @@ class Run {
     }
   }
 
-  async cleanup(): Promise<void> {
+  /** Deletes every canary still there. Returns a sentence naming any that couldn't be deleted. */
+  async cleanup(): Promise<string | undefined> {
+    this.opts.guard.beginCleanup();
     const left: string[] = [];
     for (const c of [...this.canaries].reverse()) {
       if (c.gone || c.account) continue;
       const r = this.order.find((x) => x.name === c.resource);
       if (!r?.ops.delete) {
-        left.push(`${singular(c.resource)} ${c.id}`);
+        left.push(`${singular(c.resource)} ${c.id} (the API has no delete route for ${c.resource})`);
         continue;
       }
       try {
         const call = await this.target.remove(c.owner, c.resource, c.id);
-        if (call.ok || call.status === 404) this.markGone(c);
-        else left.push(`${singular(c.resource)} ${c.id} (${call.status})`);
+        if (call.ok) this.markGone(c);
+        else left.push(`${singular(c.resource)} ${c.id} (delete returned ${call.status})`);
       } catch (error) {
         left.push(`${singular(c.resource)} ${c.id} (${(error as Error).message})`);
       }
     }
-    if (left.length > 0) {
-      this.notes.push(
-        `Canary records left behind (no delete route, or the delete failed): ${left.join(", ")}.`,
-      );
-    }
+    if (left.length === 0) return undefined;
+    const sentence = `Canary records left behind: ${left.join(", ")}. Delete them from your staging data.`;
+    this.notes.push(sentence);
+    return sentence;
+  }
+
+  cleaned(): number {
+    return this.canaries.filter((c) => !c.account && c.gone).length;
   }
 
   result(): ProbeResult {
@@ -441,7 +456,7 @@ class Run {
       stats: {
         requests: this.opts.guard.requestsSent,
         "canary records": records.length,
-        "canaries cleaned up": records.filter((c) => c.gone).length,
+        "canaries deleted": records.filter((c) => c.gone).length,
       },
     };
   }
@@ -485,6 +500,7 @@ class Run {
     parents: Record<string, string>,
   ): Canary {
     this.opts.guard.addCanary(id);
+    if (r.ops.delete) this.opts.guard.reserveForCleanup(1);
     const c: Canary = { resource: r.name, id, marker, owner, parents };
     this.canaries.push(c);
     return c;
@@ -527,22 +543,28 @@ class Run {
     };
   }
 
-  /** Every password and token this run knows, blanked. */
+  /** Every password and token this run knows, then any secret-named field or JWT, blanked. */
   private redact(text: string): string {
     let out = text;
     for (const s of this.secrets) out = out.split(s).join("********");
-    return out;
+    return scrub(out);
   }
 
   /** The status and the part of the body that matters (the matching record, not the whole list), redacted. */
-  private summary(call: Call, match?: { marker?: string | undefined; id?: string | undefined }): string {
+  private summary(
+    call: Call,
+    match?: { marker?: string | undefined; id?: string | undefined; secrets?: string[] },
+  ): string {
     let body: unknown = call.body;
-    if (Array.isArray(body) && match) {
-      const hit = body.find((x) => {
+    if (match) {
+      body = trimLists(body, (x) => {
         const s = JSON.stringify(x);
-        return (match.marker && s.includes(match.marker)) || (match.id && s.includes(match.id));
+        return !!(
+          (match.marker && s.includes(match.marker)) ||
+          (match.id && s.includes(match.id)) ||
+          match.secrets?.some((secret) => s.includes(secret))
+        );
       });
-      if (hit) body = [hit, ...(body.length > 1 ? [`… ${body.length - 1} more`] : [])];
     }
     const text = this.redact(typeof body === "string" ? body : JSON.stringify(body));
     return `${call.status}${text ? ` ${text.length > 600 ? text.slice(0, 600) + " …" : text}` : ""}`;
@@ -558,16 +580,22 @@ class Run {
   ): void {
     const k = key(rule, target);
     const existing = this.findings.get(k);
-    const evidence: Evidence[] = before.some((e) => e.sent === call.sent)
-      ? before
-      : [
-          ...before,
-          {
-            label: `${who(as)}: ${call.route}`,
-            sent: this.redact(call.sent),
-            received: this.summary(call, canary && needle(canary)),
-          },
-        ];
+    const evidence: Evidence[] = (
+      before.some((e) => e.sent === call.sent)
+        ? before
+        : [
+            ...before,
+            {
+              label: `${who(as)}: ${call.route}`,
+              sent: call.sent,
+              received: this.summary(call, canary && needle(canary)),
+            },
+          ]
+    ).map((e) => ({
+      ...e,
+      ...(e.sent ? { sent: this.redact(e.sent) } : {}),
+      ...(e.received ? { received: this.redact(e.received) } : {}),
+    }));
     if (existing) {
       existing.evidence.push(
         ...evidence.filter((e) => !existing.evidence.some((x) => x.sent === e.sent && x.label === e.label)),
@@ -594,6 +622,25 @@ class Run {
     if (add.skipped && !item.skipped) item.skipped = add.skipped;
     this.coverage.set(r.name, item);
   }
+}
+
+/** A delete is confirmed only by "not found" from the owner's own read, not by any error. */
+function isGone(check: Call): boolean {
+  return check.status === 404 || check.status === 410;
+}
+
+/** A list cut down to the first matching item, at the top level or one key down ({"users": [...]}). */
+function trimLists(body: unknown, hit: (item: unknown) => boolean): unknown {
+  if (Array.isArray(body)) {
+    const first = body.find(hit);
+    return first === undefined ? body : [first, ...(body.length > 1 ? [`… ${body.length - 1} more`] : [])];
+  }
+  if (body && typeof body === "object") {
+    return Object.fromEntries(
+      Object.entries(body).map(([k, v]) => [k, Array.isArray(v) ? trimLists(v, hit) : v]),
+    );
+  }
+  return body;
 }
 
 function needle(c: Canary): { marker?: string; id?: string } {

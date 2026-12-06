@@ -11,7 +11,7 @@ const LOOPBACK = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
  * to each probe:
  * - only loopback hosts, unless the config lists the host and carries the ownership attestation word for word;
  * - one request at a time, no faster than `requests_per_second`;
- * - a hard request budget per run;
+ * - a hard request budget per run, with part of it held back so the run can always delete its canaries;
  * - writes and deletes only to records this run created (canaries).
  */
 export class Guard {
@@ -20,7 +20,13 @@ export class Guard {
   private chain: Promise<unknown> = Promise.resolve();
   private last = Number.NEGATIVE_INFINITY;
   private sent = 0;
+  private reserved = 0;
+  private cleaning = false;
   private readonly canaries = new Set<string>();
+  /** Every list of path values that names a canary ("tasks", project id, task id), joined. */
+  private readonly paths = new Set<string>();
+  /** Resources whose canaries were registered with their path values. */
+  private readonly pathed = new Set<string>();
 
   private readonly safety: SafetyConfig;
   private readonly now: () => number;
@@ -56,9 +62,18 @@ export class Guard {
     );
   }
 
-  /** Marks a record id as created by this run, so writes and deletes may target it. */
-  addCanary(id: string): void {
+  /**
+   * Marks a record id as created by this run, so writes and deletes may target it. A transport that puts
+   * parents in the path (/projects/{projectId}/tasks/{taskId}) also passes the path values that name the
+   * record; writes to that resource must then match one of those lists exactly, so a canary id under
+   * someone else's parent is refused.
+   */
+  addCanary(id: string, path?: { resource: string; values: string[] }): void {
     this.canaries.add(id);
+    if (path) {
+      this.paths.add([path.resource, ...path.values].join("\0"));
+      this.pathed.add(path.resource);
+    }
   }
 
   isCanary(id: string): boolean {
@@ -66,7 +81,7 @@ export class Guard {
   }
 
   /** Refuses any write whose path names a record this run didn't create. */
-  checkWrite(method: string, pathValues: string[]): void {
+  checkWrite(method: string, pathValues: string[], resource?: string): void {
     if (method === "GET") return;
     const foreign = pathValues.filter((v) => !this.canaries.has(v));
     if (foreign.length > 0) {
@@ -74,13 +89,34 @@ export class Guard {
         `refused ${method} on ${foreign.join(", ")}: preflight only writes to records it created in this run`,
       );
     }
+    if (resource && this.pathed.has(resource) && !this.paths.has([resource, ...pathValues].join("\0"))) {
+      throw new GuardError(
+        `refused ${method} on ${resource} ${pathValues.join("/")}: this run created no record at that path`,
+      );
+    }
+  }
+
+  /** Holds back part of the budget: one request for each canary the run will have to delete. */
+  reserveForCleanup(requests = 1): void {
+    this.reserved += requests;
+  }
+
+  /** Cleanup has started, so the held-back budget may be spent. */
+  beginCleanup(): void {
+    this.cleaning = true;
   }
 
   /** Runs `send` when its turn comes: strictly one at a time, paced, and within the budget. */
   schedule<T>(send: () => Promise<T>): Promise<T> {
     const next = this.chain.then(async () => {
-      if (this.sent >= this.safety.max_requests) {
-        throw new GuardError(`request budget of ${this.safety.max_requests} used up (safety.max_requests)`);
+      const limit = this.cleaning ? this.safety.max_requests : this.safety.max_requests - this.reserved;
+      if (this.sent >= limit) {
+        throw new GuardError(
+          `request budget of ${this.safety.max_requests} used up (safety.max_requests)` +
+            (this.cleaning || this.reserved === 0
+              ? ""
+              : `, with ${this.reserved} held back to delete the canaries`),
+        );
       }
       const wait = this.last + this.interval - this.now();
       if (wait > 0) await this.sleep(wait);
