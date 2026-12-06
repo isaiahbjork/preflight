@@ -16,8 +16,8 @@ const HELP = `preflight: check that one customer can't see another customer's da
 Usage: preflight <command> [options]
 
 Commands:
-  db       Rebuild the database from its migrations in PGlite and check every table,
-           policy, view, function and bucket; then query the tables as two test users.
+  db       Rebuild the database from its migrations in PGlite, run the catalog rules, then
+           act as two test users on every table whose rows belong to a tenant or a user.
   api      Probe the API as two tenants, a read-only member and a signed-out caller,
            using only records the run creates.
   run      Both, for the sections preflight.yml has.

@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { ConfigError, loadConfig } from "../src/config.ts";
+import { runDb } from "../src/db/index.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "preflight-config-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -24,7 +25,8 @@ describe("loadConfig", () => {
       RENT_LEDGER_URL: "http://localhost:9",
     });
     expect(config.db?.migrations).toEqual(["db/migrations", "db/flaws"]);
-    expect(config.db?.seed).toBe("db/seed.sql");
+    // Inherited paths are anchored to the parent's folder (here the same one).
+    expect(config.db?.seed).toBe(resolve("examples/rent-ledger/db/seed.sql"));
     expect(config.api?.base_url).toBe("http://localhost:9");
     expect(config.api?.identities.a_readonly).toBeDefined();
   });
@@ -45,6 +47,19 @@ describe("loadConfig", () => {
     }
     expect(message).toContain("db.migrations:");
     expect(message).toMatch(/db: Unrecognized key.*tenant_column/);
+  });
+
+  it("keeps an extended config's paths relative to its own folder, and takes absolute paths", async () => {
+    const child = join(dir, "elsewhere");
+    mkdirSync(child, { recursive: true });
+    writeFileSync(
+      join(child, "preflight.yml"),
+      `extends: ${resolve("examples/rent-ledger/preflight.yml")}\nname: Rent Ledger, from another folder\n`,
+    );
+    const loaded = loadConfig(join(child, "preflight.yml"));
+    expect(loaded.config.db!.migrations).toEqual([resolve("examples/rent-ledger/db/migrations")]);
+    const result = await runDb(loaded.config.db!, loaded.dir);
+    expect(result.findings).toEqual([]);
   });
 
   it("refuses an extends loop", () => {

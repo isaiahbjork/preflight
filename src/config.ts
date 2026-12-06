@@ -162,8 +162,27 @@ function readMerged(file: string, seen: Set<string>): Record<string, unknown> {
   const { extends: parent, ...rest } = doc;
   if (parent === undefined) return rest;
   if (typeof parent !== "string") throw new ConfigError(`${file}: "extends" must be a path`);
-  const base = readMerged(resolve(dirname(file), parent), seen);
+  const parentFile = resolve(dirname(file), parent);
+  const base = anchorPaths(readMerged(parentFile, seen), dirname(parentFile));
   return deepMerge(base, rest);
+}
+
+/**
+ * Paths in a config are relative to its own folder. An extended config may live elsewhere, so its paths
+ * are made absolute before the child's values are merged over them.
+ */
+function anchorPaths(doc: Record<string, unknown>, dir: string): Record<string, unknown> {
+  const anchor = (p: unknown) => (typeof p === "string" && !p.includes("${") ? resolve(dir, p) : p);
+  const out = { ...doc };
+  if (isPlainObject(out.db)) {
+    const db = { ...out.db };
+    if (Array.isArray(db.migrations)) db.migrations = db.migrations.map(anchor);
+    if (db.seed !== undefined) db.seed = anchor(db.seed);
+    out.db = db;
+  }
+  if (isPlainObject(out.api) && out.api.openapi !== undefined)
+    out.api = { ...out.api, openapi: anchor(out.api.openapi) };
+  return out;
 }
 
 function deepMerge(base: Record<string, unknown>, over: Record<string, unknown>): Record<string, unknown> {

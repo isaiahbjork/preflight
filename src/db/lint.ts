@@ -260,7 +260,7 @@ function functions(ctx: LintContext): LintFinding[] {
             `-- Either let row-level security apply to the caller:`,
             `alter function ${sig} security invoker;`,
             `-- or keep definer rights, check membership first, and take it away from roles that shouldn't call it:`,
-            `revoke execute on function ${sig} from anon, public;`,
+            `-- revoke execute on function ${sig} from anon, public;`,
           ].join("\n"),
           location,
         }),

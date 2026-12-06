@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PGlite, types, type Extension } from "@electric-sql/pglite";
 
@@ -60,7 +60,7 @@ export interface LoadedDatabase {
 export function readSqlFolders(dirs: string[], baseDir: string): SqlFile[] {
   const files: SqlFile[] = [];
   for (const dir of dirs) {
-    const abs = join(baseDir, dir);
+    const abs = resolve(baseDir, dir); // absolute paths work too
     if (!statSync(abs, { throwIfNoEntry: false })?.isDirectory()) {
       throw new MigrationError("migrations folder not found", relative(baseDir, abs) || abs, undefined);
     }
@@ -87,9 +87,9 @@ export async function loadDatabase(opts: {
   const seed = opts.seed
     ? [
         {
-          path: join(opts.baseDir, opts.seed),
-          rel: opts.seed,
-          sql: readFileSync(join(opts.baseDir, opts.seed), "utf8"),
+          path: resolve(opts.baseDir, opts.seed),
+          rel: relative(opts.baseDir, resolve(opts.baseDir, opts.seed)),
+          sql: readFileSync(resolve(opts.baseDir, opts.seed), "utf8"),
         },
       ]
     : [];
