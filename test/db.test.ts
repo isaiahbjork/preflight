@@ -8,7 +8,7 @@ import type { ProbeResult } from "../src/findings.ts";
 import { readExpected, score } from "../src/scorecard.ts";
 
 const example = resolve("examples/rent-ledger");
-const expected = readExpected(join(example, "expected.yaml")).filter((e) => e.rule.startsWith("db/"));
+const expected = readExpected(join(example, "expected.yaml"));
 
 describe("preflight db on Rent Ledger", () => {
   let flawed: ProbeResult;
@@ -21,7 +21,7 @@ describe("preflight db on Rent Ledger", () => {
   });
 
   it("finds every flaw planted in the flawed build, and nothing else", () => {
-    const card = score(flawed.findings, expected);
+    const card = score(flawed.findings, expected, { sections: ["db"] });
     expect(card.missed.map((e) => e.id)).toEqual([]);
     expect(card.unexpected.map((f) => `${f.rule} ${f.target}`)).toEqual([]);
     expect(card.found).toHaveLength(9);

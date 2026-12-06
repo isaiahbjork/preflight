@@ -8,7 +8,7 @@ import type { ProbeResult } from "../src/findings.ts";
 import { readExpected, score } from "../src/scorecard.ts";
 
 const example = "examples/rent-ledger";
-const expected = readExpected(join(example, "expected.yaml")).filter((e) => e.rule.startsWith("api/"));
+const expected = readExpected(join(example, "expected.yaml"));
 
 const TABLES = ["orgs", "memberships", "properties", "leases", "payments", "tickets"];
 
@@ -41,7 +41,7 @@ for (const build of ["flawed", "fixed"] as const) {
 
     if (build === "flawed") {
       it("finds all eight planted API flaws and nothing else", () => {
-        const card = score(result.findings, expected);
+        const card = score(result.findings, expected, { sections: ["api"] });
         expect(card.missed.map((m) => m.id)).toEqual([]);
         expect(card.unexpected.map((f) => `${f.rule} ${f.target}`)).toEqual([]);
       });

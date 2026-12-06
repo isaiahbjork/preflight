@@ -11,7 +11,7 @@ import { allFindings } from "../src/findings.ts";
 import { toText } from "../src/report/text.ts";
 import { writeReports } from "../src/report/write.ts";
 import { run } from "../src/run.ts";
-import { readExpected, score } from "../src/scorecard.ts";
+import { passed, readExpected, score } from "../src/scorecard.ts";
 
 const example = "examples/rent-ledger";
 const expected = readExpected(join(example, "expected.yaml"));
@@ -25,11 +25,10 @@ for (const build of ["flawed", "fixed"] as const) {
       RENT_LEDGER_URL: server.url,
     });
     const report = await run(config, ["db", "api"]);
-    const card = score(allFindings(report), build === "flawed" ? expected : []);
+    const card = score(allFindings(report), build === "flawed" ? expected : { ...expected, flaws: [] });
     console.log(`\n=== ${build} build ===\n${toText(report, build === "flawed" ? card : undefined)}`);
     writeReports(join("reports", `rent-ledger-${build}`), report, build === "flawed" ? card : undefined);
-    const ok = card.missed.length === 0 && card.unexpected.length === 0;
-    if (!ok) {
+    if (!passed(card)) {
       failed = true;
       for (const m of card.missed) console.log(`MISSED ${m.id}: ${m.rule} ${m.target}`);
       for (const u of card.unexpected) console.log(`UNEXPECTED ${u.rule} ${u.target}`);

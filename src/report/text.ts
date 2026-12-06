@@ -46,8 +46,9 @@ export function toText(report: RunReport, card?: Scorecard): string {
   if (card) {
     const total = card.found.length + card.missed.length;
     out.push(
-      `planted flaws: ${card.found.length} of ${total} found` +
+      `${card.title}: ${card.found.length} of ${total} found` +
         (card.missed.length ? `, missed ${card.missed.map((m) => m.id).join(", ")}` : "") +
+        (card.untested.length ? `; ${card.untested.length} not tested` : "") +
         `; ${card.unexpected.length} unexpected`,
     );
   }

@@ -119,24 +119,37 @@ function lede(report: RunReport, open: number, accepted: number): string {
 
 function scorecardHtml(card: Scorecard): string {
   const total = card.found.length + card.missed.length;
+  const row = (id: string, note: string, rule: string, result: string) =>
+    `<tr><td class="mono">${esc(id)}</td><td>${inline(note)}</td><td class="mono small rule">${esc(rule)}</td><td>${result}</td></tr>`;
   const rows = [
-    ...card.found.map(
-      (x) =>
-        `<tr><td class="mono">${esc(x.expected.id)}</td><td>${inline(x.expected.note)}</td><td class="mono small rule">${esc(x.expected.rule)}</td><td><a class="ok" href="#f-${x.finding.id}">found</a></td></tr>`,
+    ...card.found.map((x) =>
+      row(
+        x.expected.id,
+        x.expected.note,
+        x.expected.rule ?? "",
+        `<a class="ok" href="#f-${x.finding.id}">found</a>`,
+      ),
     ),
-    ...card.missed.map(
-      (m) =>
-        `<tr><td class="mono">${esc(m.id)}</td><td>${inline(m.note)}</td><td class="mono small rule">${esc(m.rule)}</td><td class="miss">missed</td></tr>`,
+    ...card.missed.map((m) => row(m.id, m.note, m.rule ?? "", `<span class="miss">missed</span>`)),
+    ...card.untested.map((u) =>
+      row(
+        u.id,
+        u.note,
+        "",
+        `<span class="untested" title="${esc(u.untested)}">not tested</span><div class="why-not">${inline(u.untested ?? "")}</div>`,
+      ),
     ),
   ];
   return `
   <section class="block">
     <div class="block-head">
-      <h2>Planted flaws</h2>
-      <p class="stats"><span><b>${card.found.length} of ${total}</b> found</span><span><b>${card.unexpected.length}</b> unexpected</span></p>
+      <h2>${esc(card.title)}</h2>
+      <p class="stats"><span><b>${card.found.length} of ${total}</b> found</span>${
+        card.untested.length ? `<span><b>${card.untested.length}</b> not tested</span>` : ""
+      }<span><b>${card.unexpected.length}</b> unexpected</span></p>
     </div>
     <div class="table-scroll"><table class="score">
-      <thead><tr><th>Flaw</th><th>What was planted</th><th class="rule">Rule</th><th></th></tr></thead>
+      <thead><tr><th>Flaw</th><th>What it is</th><th class="rule">Rule</th><th></th></tr></thead>
       <tbody>${rows.join("")}</tbody>
     </table></div>
   </section>`;
@@ -315,6 +328,8 @@ td.mono{color:var(--text);white-space:nowrap}
 td.small{font-size:12px;color:var(--text-3)}
 .score .ok{color:var(--ok);text-decoration-color:rgba(74,222,128,.35)}
 .score .miss{color:var(--critical)}
+.score .untested{color:var(--text-3);white-space:nowrap}
+.score .why-not{color:var(--text-4);font-size:12px;margin-top:2px;max-width:30ch}
 .coverage td:first-child{width:30%;white-space:normal;overflow-wrap:anywhere}
 .skipped{color:var(--medium);font-size:12.5px;margin-top:3px}
 .notes{color:var(--text-2);font-size:13.5px;padding-left:18px;margin:0}

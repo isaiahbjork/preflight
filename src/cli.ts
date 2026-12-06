@@ -8,7 +8,7 @@ import { RULE_IDS, RULES } from "./rules.ts";
 import { run, type Section } from "./run.ts";
 import { toText } from "./report/text.ts";
 import { writeReports } from "./report/write.ts";
-import { readExpected, score } from "./scorecard.ts";
+import { passed, readExpected, score } from "./scorecard.ts";
 
 const HELP = `preflight: check that one customer can't see another customer's data, before launch.
 
@@ -25,7 +25,8 @@ Commands:
 Options:
   -c, --config <file>   preflight.yml to use (default: ./preflight.yml)
   -o, --out <dir>       also write report.json, report.sarif and report.html there
-      --expect <file>   score against a list of planted flaws; fail on any miss or extra
+      --expect <file>   score against a list of known flaws; fail on any miss or extra
+      --mode <name>     with --expect: only the flaws listed for this build of the app
       --fail-on <sev>   exit 1 when an open finding is this severe or worse
                         (critical, high, medium, low; default: low)
   -h, --help
@@ -43,6 +44,7 @@ export async function main(argv: string[]): Promise<number> {
         config: { type: "string", short: "c", default: "preflight.yml" },
         out: { type: "string", short: "o" },
         expect: { type: "string" },
+        mode: { type: "string" },
         "fail-on": { type: "string", default: "low" },
         help: { type: "boolean", short: "h" },
       },
@@ -86,17 +88,17 @@ export async function main(argv: string[]): Promise<number> {
         : [command as Section];
     const report = await run(loaded, sections);
     const card = values.expect
-      ? score(
-          allFindings(report),
-          readExpected(values.expect).filter((e) => sections.some((s) => e.rule.startsWith(`${s}/`))),
-        )
+      ? score(allFindings(report), readExpected(values.expect), {
+          sections,
+          ...(values.mode ? { mode: values.mode } : {}),
+        })
       : undefined;
     console.log(toText(report, card));
     if (values.out) {
       const files = writeReports(values.out, report, card);
       console.log(`\nWrote ${files.join(", ")}`);
     }
-    if (card) return card.missed.length === 0 && card.unexpected.length === 0 ? 0 : 1;
+    if (card) return passed(card) ? 0 : 1;
     const limit = SEVERITY_ORDER.indexOf(failOn);
     const failing = allFindings(report).filter(
       (f) => !f.accepted && SEVERITY_ORDER.indexOf(f.severity) <= limit,
