@@ -8,7 +8,9 @@ import {
 } from "../findings.ts";
 import type { Scorecard } from "../scorecard.ts";
 
-const useColor = !process.env.NO_COLOR && process.stdout.isTTY;
+const useColor = process.env.FORCE_COLOR
+  ? process.env.FORCE_COLOR !== "0"
+  : !process.env.NO_COLOR && process.stdout.isTTY;
 const paint = (code: string) => (s: string) => (useColor ? `\x1b[${code}m${s}\x1b[0m` : s);
 const bold = paint("1");
 const dim = paint("2");

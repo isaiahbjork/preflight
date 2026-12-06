@@ -1,10 +1,11 @@
-import { mkdtempSync, writeFileSync, mkdirSync, cpSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.ts";
 import { runDb } from "../src/db/index.ts";
 import type { ProbeResult } from "../src/findings.ts";
+import { writeReports } from "../src/report/write.ts";
 import { readExpected, score } from "../src/scorecard.ts";
 
 const example = resolve("examples/rent-ledger");
@@ -66,17 +67,22 @@ describe("the suggested fixes", () => {
   });
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-  it("close every finding when applied as one more migration", async () => {
+  it("close every finding when fixes.sql is applied as one more migration", async () => {
     cpSync(join(example, "db"), join(dir, "db"), { recursive: true });
     const f = loadConfig(join(example, "preflight.flawed.yml"));
     const before = await runDb(f.config.db!, dir);
     expect(before.findings.length).toBeGreaterThan(0);
 
+    // The same file `--out` writes, applied as one more migration.
+    const fixes = writeReports(join(dir, "out"), {
+      name: "Rent Ledger",
+      startedAt: "",
+      finishedAt: new Date().toISOString(),
+      version: "test",
+      results: [before],
+    }).find((f) => f.endsWith("fixes.sql"));
     mkdirSync(join(dir, "db/fixes"));
-    writeFileSync(
-      join(dir, "db/fixes/0901_preflight_fixes.sql"),
-      before.findings.map((x) => x.fix).join("\n\n"),
-    );
+    cpSync(fixes!, join(dir, "db/fixes/0901_preflight_fixes.sql"));
     const after = await runDb({ ...f.config.db!, migrations: [...f.config.db!.migrations, "db/fixes"] }, dir);
     expect(after.findings.map((x) => `${x.rule} ${x.target}`)).toEqual([]);
   });
