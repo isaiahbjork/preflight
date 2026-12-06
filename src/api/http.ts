@@ -26,8 +26,6 @@ export class HttpTarget implements TenantTarget {
   private readonly cfg: ApiConfig;
   private readonly guard: Guard;
   private readonly api: Map<string, ApiResource>;
-  /** The parent ids each created record was made under, to fill nested paths. */
-  private readonly parentsOf = new Map<string, Record<string, string>>();
 
   constructor(cfg: ApiConfig, baseDir: string, guard: Guard) {
     this.cfg = cfg;
@@ -133,21 +131,28 @@ export class HttpTarget implements TenantTarget {
         : (pick(call.body, "id") ?? pick(call.body, "data.id"));
     const created = call.ok && id !== undefined && id !== null ? String(id) : undefined;
     if (created) {
-      this.parentsOf.set(`${r.name}\0${created}`, input.parents);
       // Each route that names the new record, with its parents filled in, is the only place it may be written.
       for (const item of [r.routes.update, r.routes.delete, ...r.extraWrites]) {
-        if (item)
-          this.guard.addCanary(created, { resource: r.name, values: this.itemValues(r, item, created) });
+        if (item) {
+          const values = Object.values(pathParams(item, r.name, created, input.parents));
+          this.guard.addCanary(created, { resource: r.name, values });
+        }
       }
     }
     return { call, id: created, marked: JSON.stringify(body).includes(input.marker) };
   }
 
-  read(as: Session | null, resource: string, id: string, route?: string): Promise<Call> {
+  read(
+    as: Session | null,
+    resource: string,
+    id: string,
+    route?: string,
+    parents: Record<string, string> = {},
+  ): Promise<Call> {
     const r = this.resource(resource);
     const target = route ? r.extraReads.find((x) => `${x.method} ${x.path}` === route) : r.routes.read;
     if (!target) throw new TargetError(`${resource} has no read route ${route ?? ""}`);
-    return this.send(as, target, this.itemParams(r, target, id));
+    return this.send(as, target, pathParams(target, r.name, id, parents));
   }
 
   list(as: Session | null, resource: string, parents: Record<string, string>): Promise<Call> {
@@ -161,6 +166,7 @@ export class HttpTarget implements TenantTarget {
     id: string,
     marker: string,
     routeLine: string,
+    parents: Record<string, string> = {},
   ): Promise<UpdateResult | undefined> {
     const r = this.resource(resource);
     const route = [r.routes.update, ...r.extraWrites].find((x) => x && `${x.method} ${x.path}` === routeLine);
@@ -183,16 +189,22 @@ export class HttpTarget implements TenantTarget {
     const call = await this.send(
       as,
       route,
-      this.itemParams(r, route, id),
+      pathParams(route, r.name, id, parents),
       { ...base, [field]: value },
       r.name,
     );
     return { call, kind, field, value };
   }
 
-  remove(as: Session | null, resource: string, id: string): Promise<Call> {
+  remove(
+    as: Session | null,
+    resource: string,
+    id: string,
+    parents: Record<string, string> = {},
+  ): Promise<Call> {
     const r = this.resource(resource);
-    return this.send(as, r.routes.delete!, this.itemParams(r, r.routes.delete!, id), undefined, r.name);
+    const route = r.routes.delete!;
+    return this.send(as, route, pathParams(route, r.name, id, parents), undefined, r.name);
   }
 
   async signUpWith(fields: Record<string, unknown>, marker: string) {
@@ -234,15 +246,6 @@ export class HttpTarget implements TenantTarget {
       if (parent && parent !== r.name) return { parent };
     }
     return {};
-  }
-
-  /** A record's path parameters: its own id, and the ids of the parents it was created under. */
-  private itemParams(r: ApiResource, route: Route, id: string): Record<string, string> {
-    return pathParams(route, r.name, id, this.parentsOf.get(`${r.name}\0${id}`) ?? {});
-  }
-
-  private itemValues(r: ApiResource, route: Route, id: string): string[] {
-    return Object.values(this.itemParams(r, route, id));
   }
 
   private createBody(r: ApiResource, route: Route, input: CreateInput): Record<string, unknown> {

@@ -48,7 +48,9 @@ export async function probeTenants(target: TenantTarget, opts: TenantProbeOption
   if (failure instanceof Error) {
     failure.message += left
       ? `\n${left}`
-      : `\nThe run stopped early; ${run.cleaned()} it had created ${run.cleaned() === 1 ? "was" : "were"} deleted.`;
+      : run.cleaned() === 0
+        ? "\nThe run stopped before it created any canary records."
+        : `\nThe run stopped early. Every canary record it had created (${run.cleaned()}) was deleted.`;
   }
   if (failure) throw failure;
   return run.result();
@@ -224,7 +226,7 @@ class Run {
     // leaks across tenants. Without a list route, B's read is the next best check.
     const seen = r.ops.list
       ? await this.target.list(this.b, r.name, {})
-      : await this.target.read(this.b, r.name, id);
+      : await this.target.read(this.b, r.name, id, undefined, parents);
     if (contains(seen, needle(canary))) {
       canary.owner = this.b;
       this.report("api/tenant-field-trusted", call, this.a, canary, [
@@ -250,7 +252,7 @@ class Run {
         [null, "api/signed-out-write"],
         [this.a, "api/cross-tenant-write"],
       ] as const) {
-        const res = await this.target.update(as, r.name, canary.id, this.marker(), route);
+        const res = await this.target.update(as, r.name, canary.id, this.marker(), route, canary.parents);
         if (!res) {
           this.cover(r, { check: `${route}: no field it can set and confirm` });
           break;
@@ -289,7 +291,7 @@ class Run {
         : undefined;
     }
     if (!r.ops.read) return undefined;
-    const check = await this.target.read(c.owner, r.name, c.id);
+    const check = await this.target.read(c.owner, r.name, c.id, undefined, c.parents);
     return check.text.includes(res.value)
       ? {
           label: `As tenant ${c.owner.label.toUpperCase()}: the owner's own read shows the change`,
@@ -322,7 +324,7 @@ class Run {
     const mine = this.canaryOf(r, this.a);
     if (mine) {
       for (const route of r.updates) {
-        const res = await this.target.update(viewer, r.name, mine.id, this.marker(), route);
+        const res = await this.target.update(viewer, r.name, mine.id, this.marker(), route, mine.parents);
         if (!res?.call.ok) continue;
         const proof = await this.confirm(mine, res, r);
         if (proof) {
@@ -349,9 +351,11 @@ class Run {
         [this.a, "api/cross-tenant-delete"],
       ] as const) {
         if (theirs.gone) break;
-        const call = await this.target.remove(as, r.name, theirs.id);
+        const call = await this.target.remove(as, r.name, theirs.id, theirs.parents);
         if (!call.ok) continue;
-        const check = r.ops.read ? await this.target.read(this.b, r.name, theirs.id) : undefined;
+        const check = r.ops.read
+          ? await this.target.read(this.b, r.name, theirs.id, undefined, theirs.parents)
+          : undefined;
         if (check && isGone(check)) {
           this.markGone(theirs);
           this.report(rule, call, as, theirs, [
@@ -364,8 +368,11 @@ class Run {
     }
     const mine = this.canaryOf(r, this.a);
     if (this.viewer && mine && !r.self) {
-      const call = await this.target.remove(this.viewer, r.name, mine.id);
-      const check = call.ok && r.ops.read ? await this.target.read(this.a, r.name, mine.id) : undefined;
+      const call = await this.target.remove(this.viewer, r.name, mine.id, mine.parents);
+      const check =
+        call.ok && r.ops.read
+          ? await this.target.read(this.a, r.name, mine.id, undefined, mine.parents)
+          : undefined;
       if (check && isGone(check)) {
         this.markGone(mine);
         this.report("api/role-not-enforced", call, this.viewer, mine, [
@@ -428,7 +435,7 @@ class Run {
         continue;
       }
       try {
-        const call = await this.target.remove(c.owner, c.resource, c.id);
+        const call = await this.target.remove(c.owner, c.resource, c.id, c.parents);
         if (call.ok) this.markGone(c);
         else left.push(`${singular(c.resource)} ${c.id} (delete returned ${call.status})`);
       } catch (error) {
@@ -469,7 +476,7 @@ class Run {
     route: string | undefined,
     rule: RuleId,
   ): Promise<void> {
-    const call = await this.target.read(as, canary.resource, canary.id, route);
+    const call = await this.target.read(as, canary.resource, canary.id, route, canary.parents);
     if (!contains(call, needle(canary))) return;
     // A route anyone can read is reported once, as signed-out.
     if (rule === "api/cross-tenant-read" && this.findings.has(key("api/signed-out-read", call.route))) return;
@@ -526,7 +533,7 @@ class Run {
   /** Records created under a deleted record are usually deleted with it. */
   private markGone(c: Canary): void {
     c.gone = true;
-    for (const child of this.canaries) if (Object.values(child.parents).includes(c.id)) child.gone = true;
+    for (const child of this.canaries) if (child.parents[c.resource] === c.id) child.gone = true;
   }
 
   private marker(): string {

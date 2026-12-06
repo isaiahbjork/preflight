@@ -88,7 +88,17 @@ export interface TenantTarget {
     resource: string,
     input: CreateInput,
   ): Promise<{ call: Call; id: string | undefined; marked: boolean }>;
-  read(as: Session | null, resource: string, id: string, route?: string): Promise<Call>;
+  /**
+   * `parents`, on read, update and remove: the ids the record was created under (CreateInput.parents), for
+   * transports that need them to address it (/projects/{projectId}/tasks/{taskId}). Others can ignore them.
+   */
+  read(
+    as: Session | null,
+    resource: string,
+    id: string,
+    route?: string,
+    parents?: Record<string, string>,
+  ): Promise<Call>;
   list(as: Session | null, resource: string, parents: Record<string, string>): Promise<Call>;
   /** Undefined when the route has no field the probe can set and then confirm. */
   update(
@@ -97,8 +107,9 @@ export interface TenantTarget {
     id: string,
     marker: string,
     route: string,
+    parents?: Record<string, string>,
   ): Promise<UpdateResult | undefined>;
-  remove(as: Session | null, resource: string, id: string): Promise<Call>;
+  remove(as: Session | null, resource: string, id: string, parents?: Record<string, string>): Promise<Call>;
   /**
    * Creates a throwaway account that asks for privileges in its sign-up (`fields`), then returns what its
    * own profile says. Undefined when the target has no sign-up.

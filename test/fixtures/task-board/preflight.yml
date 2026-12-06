@@ -1,0 +1,12 @@
+name: Task Board
+api:
+  base_url: ${TASK_BOARD_URL:-http://127.0.0.1:4318}
+  openapi: openapi.yaml
+  auth:
+    login: { request: POST /auth/login, body: { email: "{{email}}", password: "{{password}}" }, token: token }
+    me: { request: GET /me, tenant: team }
+  identities:
+    a: { login: { email: ana@lindenworks.test, password: ana-local-pass } }
+    b: { login: { email: ben@fernhill.test, password: ben-local-pass } }
+safety:
+  requests_per_second: 20

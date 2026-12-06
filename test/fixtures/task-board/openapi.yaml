@@ -1,0 +1,40 @@
+openapi: 3.0.3
+info: { title: Task Board, version: "1" }
+paths:
+  /auth/login:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties: { email: { type: string }, password: { type: string } }
+  /me:
+    get: {}
+  /debug/users:
+    get: {}
+  /projects:
+    get: {}
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, required: [name], properties: { name: { type: string } } }
+  /projects/{projectId}:
+    get: {}
+    delete: {}
+  /projects/{projectId}/tasks:
+    get: {}
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, required: [title], properties: { title: { type: string } } }
+  /projects/{projectId}/tasks/{taskId}:
+    get: {}
+    patch:
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { title: { type: string } } }
+    delete: {}
