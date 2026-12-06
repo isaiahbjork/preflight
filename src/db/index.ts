@@ -1,12 +1,19 @@
-import type { DbConfig } from "../config.ts";
+import { ConfigError, type DbConfig } from "../config.ts";
 import { finding, type CoverageItem, type Evidence, type Finding, type ProbeResult } from "../findings.ts";
 import { qualified, readCatalog, type Catalog, type Relation } from "./catalog.ts";
 import { dropPolicy, findMembership, replacePolicy, soundPolicies } from "./fixes.ts";
 import { IdentityAnalyzer } from "./identity.ts";
-import { describeOwner, lint, type LintFinding } from "./lint.ts";
+import { describeOwner, lint, type Access, type LintFinding } from "./lint.ts";
 import { loadDatabase } from "./load.ts";
 import { locate } from "./locate.ts";
-import { culprits, probeRelations, type Observation, type RelationProbe } from "./probe.ts";
+import {
+  culprits,
+  probeRelations,
+  type DbUser,
+  type Observation,
+  type ObservationKind,
+  type RelationProbe,
+} from "./probe.ts";
 import { tenantPaths } from "./tenancy.ts";
 
 /** What isn't checked, stated in every database report. */
@@ -35,6 +42,7 @@ export async function runDb(config: DbConfig, baseDir: string): Promise<ProbeRes
 
     let probes: RelationProbe[] = [];
     if (config.users) {
+      await checkUsers(db, config.users, membership);
       const exposed = [...paths.values()].filter(
         (p) =>
           config.schemas.includes(p.relation.schema) &&
@@ -48,18 +56,16 @@ export async function runDb(config: DbConfig, baseDir: string): Promise<ProbeRes
     const extra: Finding[] = [];
     for (const leak of attach(lints, probes)) {
       const names = suspectPolicies(catalog, leak.probe.path.relation, leak.kind).map((p) => p.name);
-      const me = leak.observations[0]?.as;
-      const found =
-        config.users && me !== undefined
-          ? await culprits(
-              db,
-              leak.probe.path,
-              leak.kind,
-              me === "anon" ? undefined : config.users[me],
-              me === "anon" ? undefined : config.users[me === "a" ? "b" : "a"].tenant,
-              names,
-            )
-          : [];
+      const first = leak.observations[0]!;
+      const found = config.users
+        ? await culprits(
+            db,
+            leak.probe.path,
+            first,
+            first.as === "anon" ? undefined : config.users[first.as],
+            names,
+          )
+        : [];
       extra.push(probeFinding(leak, found, { files, membership, catalog, identity }));
     }
     const findings = [...lints.map((l) => l.finding), ...extra];
@@ -78,7 +84,8 @@ export async function runDb(config: DbConfig, baseDir: string): Promise<ProbeRes
           .length,
         views: catalog.relations.filter((r) => r.kind === "view" && config.schemas.includes(r.schema)).length,
         policies: catalog.policies.length,
-        functions: catalog.functions.length,
+        // Not the auth.uid() and storage stand-ins preflight adds itself.
+        functions: catalog.functions.filter((f) => f.schema !== "auth" && f.schema !== "storage").length,
         "tables queried as users": probes.length,
       },
     };
@@ -87,12 +94,14 @@ export async function runDb(config: DbConfig, baseDir: string): Promise<ProbeRes
   }
 }
 
-type Kind = LintFinding["covers"][number];
+type Kind = Access;
 
-const KIND_OF: Record<Observation["kind"], Kind> = {
+const KIND_OF: Record<ObservationKind, Kind> = {
   "cross-tenant-read": "read",
   "cross-tenant-write": "write",
   "cross-tenant-delete": "delete",
+  "cross-tenant-insert": "insert",
+  "cross-tenant-move": "move",
   "anon-read": "anon",
 };
 
@@ -114,7 +123,7 @@ function attach(lints: LintFinding[], probes: RelationProbe[]): Leak[] {
     for (const obs of probe.observations) {
       const kind = KIND_OF[obs.kind];
       const owner = lints.find((l) => l.relation?.oid === r.oid && l.covers.includes(kind));
-      if (owner) owner.finding.evidence.push(evidenceOf(obs, r));
+      if (owner) owner.finding.evidence.push(evidenceOf(obs, r, probe.path.user));
       else unexplained.set(kind, [...(unexplained.get(kind) ?? []), obs]);
     }
     for (const [kind, observations] of unexplained) leaks.push({ kind, observations, probe });
@@ -126,6 +135,8 @@ const COMMANDS: Record<Kind, readonly string[]> = {
   read: ["SELECT", "ALL"],
   write: ["UPDATE", "ALL"],
   delete: ["DELETE", "ALL"],
+  insert: ["INSERT", "ALL"],
+  move: ["UPDATE", "ALL"],
   anon: ["SELECT", "ALL"],
 };
 
@@ -146,23 +157,40 @@ function probeFinding(
   ctx: ProbeContext,
 ): Finding {
   const r = probe.path.relation;
-  const rule = (
+  const rule =
+    kind === "read" ? "db/cross-tenant-read" : kind === "anon" ? "db/anon-read" : "db/cross-tenant-write";
+  const first = observations[0]!;
+  const cmd = (
     {
-      read: "db/cross-tenant-read",
-      write: "db/cross-tenant-write",
-      delete: "db/cross-tenant-write",
-      anon: "db/anon-read",
+      read: "SELECT",
+      write: "UPDATE",
+      delete: "DELETE",
+      insert: "INSERT",
+      move: "UPDATE",
+      anon: "SELECT",
     } as const
   )[kind];
-  const first = observations[0]!;
-  const cmd = ({ read: "SELECT", write: "UPDATE", delete: "DELETE", anon: "SELECT" } as const)[kind];
-  const verb = ({ read: "read", write: "update", delete: "delete", anon: "read" } as const)[kind];
-  const title =
-    kind === "anon"
-      ? `Signed-out callers can read ${first.rows} rows of ${qualified(r)}`
-      : `A user in one tenant can ${verb} the other tenant's rows in ${qualified(r)}`;
+  const user = probe.path.user;
+  const other = user ? "another user's" : "the other tenant's";
+  const title = {
+    anon: `Signed-out callers can read ${first.rows} rows of ${qualified(r)}`,
+    read: `A user ${user ? "" : "in one tenant "}can read ${other} rows in ${qualified(r)}`,
+    write: `A user ${user ? "" : "in one tenant "}can update ${other} rows in ${qualified(r)}`,
+    delete: `A user ${user ? "" : "in one tenant "}can delete ${other} rows in ${qualified(r)}`,
+    insert: `A user can insert rows into ${user ? "another user's account" : "the other tenant"} in ${qualified(r)}`,
+    move: `A user can move their own rows into ${user ? "another user's account" : "the other tenant"} in ${qualified(r)}`,
+  }[kind];
+  const suffix = {
+    read: "",
+    anon: "",
+    write: "",
+    delete: " (delete)",
+    insert: " (insert)",
+    move: " (update into another tenant)",
+  }[kind];
   const suspects = suspectPolicies(ctx.catalog, r, kind).map(
-    (p) => `"${p.name}": ${p.qual ?? p.withCheck ?? "(no condition)"}`,
+    (p) =>
+      `"${p.name}": ${kind === "insert" || kind === "move" ? (p.withCheck ?? p.qual) : (p.qual ?? p.withCheck ?? "(no condition)")}`,
   );
   const culpritPolicies = suspectPolicies(ctx.catalog, r, kind).filter((p) => culpritNames.includes(p.name));
   const blame =
@@ -172,13 +200,13 @@ function probeFinding(
   return finding({
     rule,
     title,
-    target: kind === "delete" ? `${qualified(r)} (delete)` : qualified(r),
+    target: `${qualified(r)}${suffix}`,
     detail:
       kind === "anon"
         ? "Queried as the anon role, which anyone holding the project's public API key can use."
-        : `No catalog rule explains this: a policy names the caller, but doesn't tie the row's tenant (${describeOwner(probe.path)}) to the caller's.${blame || " Look for a membership subquery that isn't correlated with the row."}`,
+        : `No catalog rule explains this: a policy names the caller, but doesn't tie the row's ${user ? "owner" : "tenant"} (${describeOwner(probe.path)}) to the caller's${kind === "insert" || kind === "move" ? " in its WITH CHECK" : ""}.${blame || " Look for a membership subquery that isn't correlated with the row."}`,
     evidence: [
-      ...observations.map((o) => evidenceOf(o, r)),
+      ...observations.map((o) => evidenceOf(o, r, user)),
       ...(suspects.length > 0
         ? [
             {
@@ -205,16 +233,55 @@ function probeFinding(
   });
 }
 
-function evidenceOf(obs: Observation, r: Relation): Evidence {
+function evidenceOf(obs: Observation, r: Relation, user = false): Evidence {
   const who = obs.as === "anon" ? "As anon" : `As user ${obs.as.toUpperCase()}`;
-  const what =
-    obs.kind === "anon-read"
-      ? `read ${obs.rows} rows`
-      : `${obs.kind === "cross-tenant-read" ? "read" : obs.kind === "cross-tenant-write" ? "updated" : "deleted"} ${obs.rows} of the other tenant's ${obs.of ?? "?"} rows`;
-  return {
-    label: `${who}, ${qualified(r)}: ${what}${obs.kind === "anon-read" || obs.kind === "cross-tenant-read" ? "" : " (rolled back)"}`,
-    sent: obs.sql,
-  };
+  const other = user ? "the other user" : "the other tenant";
+  const what = {
+    "anon-read": `read ${obs.rows} rows`,
+    "cross-tenant-read": `read ${obs.rows} of ${other}'s ${obs.of ?? "?"} rows`,
+    "cross-tenant-write": `updated ${obs.rows} of ${other}'s ${obs.of ?? "?"} rows`,
+    "cross-tenant-delete": `deleted ${obs.rows} of ${other}'s ${obs.of ?? "?"} rows`,
+    "cross-tenant-insert": `inserted a row that belongs to ${other}`,
+    "cross-tenant-move": `moved one of its own rows to ${other}`,
+  }[obs.kind];
+  const read = obs.kind === "anon-read" || obs.kind === "cross-tenant-read";
+  return { label: `${who}, ${qualified(r)}: ${what}${read ? "" : " (rolled back)"}`, sent: obs.sql };
+}
+
+/**
+ * The configured test users must exist after the seed, and belong to the tenants the config says. A typo
+ * would otherwise drop one direction of the probe without a word.
+ */
+async function checkUsers(
+  db: Parameters<typeof readCatalog>[0],
+  users: { a: DbUser; b: DbUser },
+  membership: ReturnType<typeof findMembership>,
+): Promise<void> {
+  for (const [label, u] of Object.entries(users)) {
+    const found = await db.query(`select 1 from auth.users where id::text = $1`, [u.id]);
+    if (found.rows.length === 0) {
+      throw new ConfigError(`db.users.${label}.id ${u.id} is not in auth.users once the seed has run`);
+    }
+    if (u.tenant && membership) {
+      const m = membership;
+      const member = await db.query(
+        `select 1 from ${quoteRel(m.relation)} where "${m.userColumn}"::text = $1 and "${m.tenantColumn}"::text = $2`,
+        [u.id, u.tenant],
+      );
+      if (member.rows.length === 0) {
+        throw new ConfigError(
+          `db.users.${label}: user ${u.id} is not a member of tenant ${u.tenant} in ${qualified(m.relation)}`,
+        );
+      }
+    }
+  }
+  if (users.a.tenant && users.a.tenant === users.b.tenant) {
+    throw new ConfigError("db.users.a and db.users.b are in the same tenant; they must be in different ones");
+  }
+}
+
+function quoteRel(r: Relation): string {
+  return `"${r.schema}"."${r.name}"`;
 }
 
 function coverageOf(
@@ -229,17 +296,24 @@ function coverageOf(
     .map((r) => {
       const path = paths.get(r.oid);
       const probe = probed.get(r.oid);
-      const checks = [r.kind === "view" ? "security_invoker" : "row-level security", "policies"];
-      if (probe)
+      // Policies are judged only on tables whose rows have an owner; elsewhere `using (true)` can be right.
+      const checks = [r.kind === "view" ? "security_invoker" : "row-level security"];
+      if (path) checks.push(path.user ? "policies (per-user rows)" : "policies");
+      if (probe && !probe.skipped)
         checks.push(
           r.kind === "view"
             ? "read as users A, B and anon"
-            : "read, update, delete as users A, B; read as anon",
+            : "read, update, delete, insert, move as users A, B; read as anon",
         );
       return {
         target: qualified(r),
         checks,
-        ...(path ? {} : { skipped: "no tenant column or foreign-key path to one, so not queried as users" }),
+        ...(path
+          ? {}
+          : {
+              skipped:
+                "no tenant or user column, or foreign-key path to one: policies not judged, not queried as users",
+            }),
         ...(probe?.skipped ? { skipped: probe.skipped } : {}),
       };
     });

@@ -28,8 +28,13 @@ export interface LintFinding {
   finding: Finding;
   relation?: Relation;
   /** Which probe observations this finding explains. */
-  covers: ("read" | "write" | "delete" | "anon")[];
+  covers: Access[];
 }
+
+/** What a probe observation shows a caller could do: "move" is an update that puts a row in another tenant. */
+export type Access = "read" | "write" | "delete" | "insert" | "move" | "anon";
+
+const EVERYTHING: Access[] = ["read", "write", "delete", "insert", "move", "anon"];
 
 const API_ROLES = new Set(["public", "anon", "authenticated"]);
 
@@ -60,13 +65,13 @@ function tables(ctx: LintContext): LintFinding[] {
     }
     out.push({
       relation: r,
-      covers: ["read", "write", "delete", "anon"],
+      covers: EVERYTHING,
       finding: finding({
         rule: "db/rls-disabled",
         title: `${qualified(r)} has row-level security turned off, and ${roles}`,
         target: qualified(r),
         detail: path
-          ? `Rows belong to a tenant through ${describeOwner(path)}, but nothing filters them by tenant.`
+          ? `Rows belong to a ${path.user ? "user" : "tenant"} through ${describeOwner(path)}, but nothing filters them by ${path.user ? "user" : "tenant"}.`
           : "Every row is visible to every API role that has a grant on it.",
         evidence: [
           {
@@ -91,11 +96,26 @@ function policies(ctx: LintContext): LintFinding[] {
     if (!table || !table.rls || !p.permissive) continue; // Restrictive policies only narrow access.
     if (!p.roles.some((role) => API_ROLES.has(role))) continue;
     const path = ctx.paths.get(table.oid);
-    if (!path) continue; // Not tenant data (a lookup table, say); `true` can be right there.
+    if (!path) continue; // Not tenant or user data (a lookup table, say); `true` can be right there.
 
-    const exprs = [p.qual, p.withCheck].filter((e): e is string => e !== null);
+    // USING and WITH CHECK are judged separately: an update policy that checks the tenant in USING but
+    // only sign-in in WITH CHECK lets a user move their own row into another tenant.
+    const clauses = (
+      [
+        ["using", p.qual],
+        ["with check", p.withCheck],
+      ] as const
+    ).filter((c): c is ["using" | "with check", string] => c[1] !== null);
+    const exprs = clauses.map(([, e]) => e);
     const allowsAll = exprs.some((e) => isTrue(e));
-    const uses = exprs.map((e) => ctx.identity.expression(e));
+    const judged = clauses.map(([clause, e]) => ({ clause, e, use: ctx.identity.expression(e) }));
+    const blind = judged.filter((j) => j.use === "none");
+    const presence = judged.filter((j) => j.use === "presence");
+    const shown = (list: typeof judged) =>
+      list.length === judged.length
+        ? `Its condition, \`${exprs.join(" / ")}\`,`
+        : `Its ${list.map((j) => j.clause).join(" and ")} condition, \`${list.map((j) => j.e).join(" / ")}\`,`;
+    const owner = path.user ? "user" : "tenant";
     const label = policyLabel(p, table);
     const where = `${p.cmd === "ALL" ? "all commands" : p.cmd.toLowerCase()} on ${qualified(table)}, for ${p.roles.join(", ")}`;
     const base = {
@@ -115,7 +135,7 @@ function policies(ctx: LintContext): LintFinding[] {
           : ""),
       location: locate(ctx.files, "policy", p.name, table.name),
     };
-    const covers = coversFor(p);
+    const covers = coversFor(p, allowsAll ? judged : [...blind, ...presence]);
 
     if (allowsAll) {
       out.push({
@@ -128,7 +148,7 @@ function policies(ctx: LintContext): LintFinding[] {
           detail: `Its condition is \`true\`, so it passes rows of every tenant. Permissive policies are OR'ed together, so this one opens the table whatever the others say.`,
         }),
       });
-    } else if (uses.every((u) => u === "none")) {
+    } else if (blind.length > 0) {
       out.push({
         relation: table,
         covers,
@@ -136,18 +156,20 @@ function policies(ctx: LintContext): LintFinding[] {
           ...base,
           rule: "db/policy-no-identity",
           title: `Policy "${p.name}" never checks who is asking (${where})`,
-          detail: `Its condition, \`${exprs.join(" / ")}\`, doesn't use auth.uid() or the JWT, directly or through a function it calls, so it passes the same rows for every user of every tenant.`,
+          detail: `${shown(blind)} doesn't use auth.uid() or the JWT, directly or through a function it calls, so it passes the same rows for every ${path.user ? "user" : "user of every tenant"}.`,
         }),
       });
-    } else if (!uses.includes("checks")) {
+    } else if (presence.length > 0) {
       out.push({
         relation: table,
         covers,
         finding: finding({
           ...base,
           rule: "db/policy-no-tenant",
-          title: `Policy "${p.name}" checks that someone is signed in, not which tenant they're in (${where})`,
-          detail: `Its condition, \`${exprs.join(" / ")}\`, passes any signed-in user. Rows here belong to a tenant through ${describeOwner(path)}.`,
+          title: path.user
+            ? `Policy "${p.name}" checks that someone is signed in, not that the row is theirs (${where})`
+            : `Policy "${p.name}" checks that someone is signed in, not which tenant they're in (${where})`,
+          detail: `${shown(presence)} passes any signed-in user. Rows here belong to a ${owner} through ${describeOwner(path)}.`,
         }),
       });
     }
@@ -291,18 +313,25 @@ function wrap(expr: string): string {
   return expr.startsWith("(") && expr.endsWith(")") ? expr : `(${expr})`;
 }
 
-function coversFor(p: Policy): LintFinding["covers"] {
-  switch (p.cmd) {
-    case "SELECT":
-      return ["read"];
-    case "UPDATE":
-    case "INSERT":
-      return ["write"];
-    case "DELETE":
-      return ["delete"];
-    case "ALL":
-      return ["read", "write", "delete"];
+/**
+ * The observations a weak clause explains. USING filters existing rows (read, update, delete); WITH CHECK
+ * judges new ones (insert, and an update's result). Without a WITH CHECK, Postgres uses USING for both.
+ */
+function coversFor(p: Policy, weak: { clause: "using" | "with check" }[]): Access[] {
+  const out = new Set<Access>();
+  const usingWeak = weak.some((w) => w.clause === "using");
+  const checkWeak = weak.some((w) => w.clause === "with check") || (usingWeak && p.withCheck === null);
+  const all = p.cmd === "ALL";
+  if (usingWeak) {
+    if (all || p.cmd === "SELECT") out.add("read");
+    if (all || p.cmd === "UPDATE") out.add("write");
+    if (all || p.cmd === "DELETE") out.add("delete");
   }
+  if (checkWeak) {
+    if (all || p.cmd === "INSERT") out.add("insert");
+    if (all || p.cmd === "UPDATE") out.add("move");
+  }
+  return [...out];
 }
 
 function isTrue(expr: string): boolean {

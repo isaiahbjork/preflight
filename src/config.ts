@@ -72,7 +72,7 @@ const apiSchema = z
   })
   .strict();
 
-const dbUser = z.object({ id: z.uuid(), tenant: z.string() }).strict();
+const dbUser = z.object({ id: z.uuid(), tenant: z.string().optional() }).strict();
 
 const dbSchema = z
   .object({

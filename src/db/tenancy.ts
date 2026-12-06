@@ -7,17 +7,26 @@ export interface Hop {
   refColumn: string;
 }
 
-/** How to find the tenant of a row: a column on the row itself, or a column reached through foreign keys. */
+/**
+ * How to find who a row belongs to: a column on the row itself, or a column reached through foreign keys.
+ * Usually that is a tenant (org_id). Tables with no tenant but a foreign key to auth.users (profiles,
+ * notes) belong to a user instead, and `user` is set.
+ */
 export interface TenantPath {
   relation: Relation;
   hops: Hop[];
-  /** The column holding the tenant, on the last relation of the path. */
+  /** The column holding the tenant, or the owning user's id, on the last relation of the path. */
   column: string;
   /** The relation is the tenant table itself (orgs): a row's tenant is its own key. */
   root: boolean;
+  /** Rows belong to a user (a foreign key to auth.users), not to a tenant. */
+  user?: boolean;
 }
 
-/** Finds a tenant path for every table and view in the exposed schemas that has one. */
+/**
+ * Finds an owner for every table and view that has one: a tenant first (a tenant column, or a foreign-key
+ * path to one), otherwise a user (a foreign key to auth.users, or a path to a table that has one).
+ */
 export function tenantPaths(catalog: Catalog, tenantColumns: string[]): Map<number, TenantPath> {
   const paths = new Map<number, TenantPath>();
   const direct = (r: Relation) => tenantColumns.find((c) => r.columns.includes(c));
@@ -40,7 +49,17 @@ export function tenantPaths(catalog: Catalog, tenantColumns: string[]): Map<numb
     if (col) paths.set(r.oid, { relation: r, hops: [], column: col, root: false });
   }
 
-  // Child tables: follow single-column foreign keys, breadth first, up to three hops.
+  followForeignKeys(catalog, paths);
+  for (const r of catalog.relations) {
+    if (paths.has(r.oid) || !r.userColumns[0]) continue;
+    paths.set(r.oid, { relation: r, hops: [], column: r.userColumns[0], root: false, user: true });
+  }
+  followForeignKeys(catalog, paths);
+  return paths;
+}
+
+/** Child tables: follow single-column foreign keys, breadth first, up to three hops, to a table with an owner. */
+function followForeignKeys(catalog: Catalog, paths: Map<number, TenantPath>): void {
   for (const r of catalog.relations) {
     if (paths.has(r.oid) || r.kind !== "table") continue;
     const queue: { rel: Relation; hops: Hop[] }[] = [{ rel: r, hops: [] }];
@@ -56,7 +75,7 @@ export function tenantPaths(catalog: Catalog, tenantColumns: string[]): Map<numb
         const next = [...hops, { from: rel, column: fk.column, to, refColumn: fk.refColumn }];
         const target = paths.get(to.oid);
         if (target && target.hops.length === 0) {
-          found = { relation: r, hops: next, column: target.column, root: false };
+          found = { relation: r, hops: next, column: target.column, root: false, user: target.user };
           break;
         }
         queue.push({ rel: to, hops: next });
@@ -67,7 +86,6 @@ export function tenantPaths(catalog: Catalog, tenantColumns: string[]): Map<numb
       }
     }
   }
-  return paths;
 }
 
 /** SQL that lists each row's key and tenant, run as the superuser so the joins see everything. */

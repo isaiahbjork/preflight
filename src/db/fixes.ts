@@ -40,11 +40,14 @@ export function findMembership(
 export function tenantCondition(path: TenantPath, membership: Membership | undefined): string {
   const r = path.relation;
   const self = r.name;
-  const mine = membership
-    ? `(select ${ident(membership.tenantColumn)} from ${quote(membership.relation)} where ${ident(membership.userColumn)} = (select auth.uid()))`
-    : `((select auth.jwt() -> 'app_metadata' ->> 'org_id')::uuid)`;
-  const isIn = membership ? "in" : "=";
+  const mine = path.user
+    ? `(select auth.uid())`
+    : membership
+      ? `(select ${ident(membership.tenantColumn)} from ${quote(membership.relation)} where ${ident(membership.userColumn)} = (select auth.uid()))`
+      : `((select auth.jwt() -> 'app_metadata' ->> 'org_id')::uuid)`;
+  const isIn = membership && !path.user ? "in" : "=";
 
+  if (path.user && path.hops.length === 0) return `${ident(path.column)} = (select auth.uid())`;
   if (membership && membership.relation.oid === r.oid) {
     return `${ident(membership.userColumn)} = (select auth.uid())`;
   }
@@ -79,7 +82,7 @@ export function tenantPolicy(
   name?: string,
 ): string {
   const cond = tenantCondition(path, membership);
-  const label = name ?? `${path.relation.name}: own tenant (${cmd.toLowerCase()})`;
+  const label = name ?? `${path.relation.name}: own ${path.user ? "rows" : "tenant"} (${cmd.toLowerCase()})`;
   const clause = COMMAND_CLAUSE[cmd];
   const parts = [
     `create policy ${ident(label)} on ${quote(path.relation)}`,
@@ -129,7 +132,7 @@ export function replacePolicy(
     const names = remaining.map((p) => `"${p.name}"`).join(" and ");
     return [
       ...drop,
-      `-- ${names} already ${remaining.length > 1 ? "cover" : "covers"} ${cmd.toLowerCase()} for the caller's own tenant.`,
+      `-- ${names} already ${remaining.length > 1 ? "cover" : "covers"} ${cmd.toLowerCase()} for the caller's own ${path.user ? "rows" : "tenant"}.`,
     ].join("\n");
   }
   return [...drop, "", tenantPolicy(path, membership, cmd)].join("\n");
