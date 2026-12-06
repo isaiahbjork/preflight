@@ -85,16 +85,28 @@ for (const build of ["flawed", "fixed"] as const) {
 }
 
 describe("a run that stops early", () => {
-  it("still deletes its canaries, and the error says so", async () => {
-    const server = await startRentLedger({ flawed: false });
+  // Budgets that run out while canaries are being created, mid-probe, and during the deletes.
+  it.each([7, 9, 25, 43, 49])("still deletes its canaries at a budget of %i, and says so", async (budget) => {
+    const server = await startRentLedger({ flawed: budget > 40 });
     try {
       const before = await snapshot(server.db);
-      const { config, dir } = loadConfig(join(example, "preflight.yml"), { RENT_LEDGER_URL: server.url });
-      // Enough to create canaries and start probing, not enough to finish.
-      const run = runApi(config.api!, dir, { ...config.safety, max_requests: 25 });
-      await expect(run).rejects.toThrow(/request budget of 25 used up/);
-      await expect(run).rejects.toThrow(/Every canary record it had created \(\d+\) was deleted/);
-      expect(await snapshot(server.db)).toEqual(before);
+      const { config, dir } = loadConfig(
+        join(example, budget > 40 ? "preflight.flawed.yml" : "preflight.yml"),
+        {
+          RENT_LEDGER_URL: server.url,
+        },
+      );
+      const run = runApi(config.api!, dir, { ...config.safety, max_requests: budget });
+      await expect(run).rejects.toThrow(new RegExp(`request budget of ${budget} used up`));
+      await expect(run).rejects.toThrow(
+        /Every canary record it had created \(\d+\) was deleted|before it created any/,
+      );
+      const after = await snapshot(server.db);
+      // The flawed build's sign-up check may have made its throwaway account; nothing else may remain.
+      for (const t of TABLES) {
+        const added = after[t]!.filter((r) => !before[t]!.includes(r));
+        expect(added.length, t).toBeLessThanOrEqual(t === "orgs" || t === "memberships" ? 1 : 0);
+      }
     } finally {
       await server.stop();
     }

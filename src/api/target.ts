@@ -123,7 +123,8 @@ export interface TenantTarget {
 /**
  * Whether a successful response contains the record. A record that carries a marker is recognised only by
  * it, so a list showing public fields (a title, an id) doesn't count. One with no text field to mark is
- * recognised by its id in a JSON body.
+ * recognised by its id as a value in the JSON body: under an id-like key when the id is a number (so B's
+ * record 1 isn't found in A's `{"id": 11, "quantity": 1}`), under any key when it is a distinctive string.
  */
 export function contains(
   call: Call,
@@ -131,5 +132,13 @@ export function contains(
 ): boolean {
   if (!call.ok) return false;
   if (needle.marker) return call.text.includes(needle.marker);
-  return !!needle.id && call.text.includes(needle.id) && call.body !== null && typeof call.body === "object";
+  if (!needle.id || call.body === null || typeof call.body !== "object") return false;
+  const id = needle.id;
+  const numeric = /^\d+$/.test(id);
+  const found = (node: unknown, key: string): boolean => {
+    if (Array.isArray(node)) return node.some((x) => found(x, key));
+    if (node && typeof node === "object") return Object.entries(node).some(([k, v]) => found(v, k));
+    return String(node) === id && (!numeric || /(^|_)id$|Id$/.test(key));
+  };
+  return found(call.body, "");
 }

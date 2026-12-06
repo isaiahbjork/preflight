@@ -4,7 +4,14 @@ import type { Guard } from "../guard.ts";
 import { scrub } from "../redact.ts";
 import type { RuleId } from "../rules.ts";
 import { singular } from "./openapi.ts";
-import { contains, type Call, type ResourceSpec, type Session, type TenantTarget } from "./target.ts";
+import {
+  contains,
+  type Call,
+  type CreateInput,
+  type ResourceSpec,
+  type Session,
+  type TenantTarget,
+} from "./target.ts";
 
 export interface TenantProbeOptions {
   /** Every record the run creates is registered here, so writes and deletes can only reach those. */
@@ -214,7 +221,7 @@ class Run {
     const parents = this.parentsOf(r, this.a);
     if (r.parent && !parents[r.parent]) return;
     const marker = this.marker();
-    const { call, id, marked } = await this.target.create(this.a, r.name, {
+    const { call, id, marked } = await this.create(this.a, r, {
       marker,
       parents,
       extra: { [field]: this.b.tenant },
@@ -308,7 +315,7 @@ class Run {
       const parents = this.parentsOf(r, this.a);
       if (!r.parent || parents[r.parent]) {
         const marker = this.marker();
-        const { call, id, marked } = await this.target.create(viewer, r.name, { marker, parents });
+        const { call, id, marked } = await this.create(viewer, r, { marker, parents });
         if (call.ok) {
           const canary = id ? this.register(id, marked ? marker : undefined, r, this.a, parents) : undefined;
           this.report("api/role-not-enforced", call, viewer, canary, [
@@ -436,7 +443,8 @@ class Run {
       }
       try {
         const call = await this.target.remove(c.owner, c.resource, c.id, c.parents);
-        if (call.ok) this.markGone(c);
+        // With the parents in the path, a 404 means it's already gone: deleted during the run, or with its parent.
+        if (call.ok || isGone(call)) this.markGone(c);
         else left.push(`${singular(c.resource)} ${c.id} (delete returned ${call.status})`);
       } catch (error) {
         left.push(`${singular(c.resource)} ${c.id} (${(error as Error).message})`);
@@ -489,14 +497,28 @@ class Run {
     parents: Record<string, string>,
   ): Promise<Canary | undefined> {
     const marker = this.marker();
-    const { call, id, marked } = await this.target.create(owner, r.name, { marker, parents });
+    const { call, id, marked } = await this.create(owner, r, { marker, parents });
     if (!call.ok || !id) {
       this.notes.push(
-        `${call.route} as tenant ${owner.label.toUpperCase()} returned ${call.status}${id ? "" : " with no id"}: ${this.redact(call.text.slice(0, 160))}`,
+        `${call.route} as tenant ${owner.label.toUpperCase()} returned ${call.status}${id ? "" : " with no id"}: ${this.redact(call.text).slice(0, 160)}`,
       );
       return undefined;
     }
     return this.register(id, marked ? marker : undefined, r, owner, parents);
+  }
+
+  /**
+   * Creates a record, holding back the request that will delete it before the create is sent, so a run
+   * that hits its budget can still clean up everything it made.
+   */
+  private async create(as: Session | null, r: ResourceSpec, input: CreateInput) {
+    if (r.ops.delete) this.opts.guard.reserveForCleanup(1);
+    const res = await this.target.create(as, r.name, input).catch((error: unknown) => {
+      if (r.ops.delete) this.opts.guard.reserveForCleanup(-1);
+      throw error;
+    });
+    if (r.ops.delete && !(res.call.ok && res.id)) this.opts.guard.reserveForCleanup(-1);
+    return res;
   }
 
   private register(
@@ -507,7 +529,6 @@ class Run {
     parents: Record<string, string>,
   ): Canary {
     this.opts.guard.addCanary(id);
-    if (r.ops.delete) this.opts.guard.reserveForCleanup(1);
     const c: Canary = { resource: r.name, id, marker, owner, parents };
     this.canaries.push(c);
     return c;

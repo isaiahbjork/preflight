@@ -96,9 +96,9 @@ export class Guard {
     }
   }
 
-  /** Holds back part of the budget: one request for each canary the run will have to delete. */
+  /** Holds back part of the budget: one request for each canary the run will have to delete. Negative releases. */
   reserveForCleanup(requests = 1): void {
-    this.reserved += requests;
+    this.reserved = Math.max(0, this.reserved + requests);
   }
 
   /** Cleanup has started, so the held-back budget may be spent. */

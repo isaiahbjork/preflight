@@ -19,8 +19,11 @@ let failed = false;
 const summary: string[] = [];
 
 for (const build of ["flawed", "fixed"] as const) {
-  // The port `npm run rent-ledger` uses, so the repro lines in the published reports work as printed.
-  const server = await startRentLedger({ flawed: build === "flawed", port: 4317 });
+  // The ports `npm run rent-ledger` uses for each build, so published repro lines work as printed.
+  const server = await startRentLedger({
+    flawed: build === "flawed",
+    port: build === "flawed" ? 4318 : 4317,
+  });
   try {
     const config = loadConfig(join(example, build === "flawed" ? "preflight.flawed.yml" : "preflight.yml"), {
       ...process.env,

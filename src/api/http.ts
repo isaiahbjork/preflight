@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { resolve as resolvePath } from "node:path";
 import type { ApiConfig } from "../config.ts";
 import type { Guard } from "../guard.ts";
-import { redactValue, SECRET_FIELD } from "../redact.ts";
+import { redactValue, scrub, SECRET_FIELD } from "../redact.ts";
 import {
   operations,
   readOpenApi,
@@ -66,7 +66,7 @@ export class HttpTarget implements TenantTarget {
       );
       if (!call.ok)
         throw new TargetError(
-          `sign-up for identity ${label} failed: ${call.status} ${call.text.slice(0, 200)}`,
+          `sign-up for identity ${label} failed: ${call.status} ${scrub(call.text).slice(0, 200)}`,
         );
     }
     const login = await this.send(
