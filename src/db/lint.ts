@@ -1,6 +1,13 @@
 import { finding, type Finding } from "../findings.ts";
 import { qualified, type Catalog, type Policy, type Relation } from "./catalog.ts";
-import { dropPolicy, funcSignature, tenantPolicy, type Membership } from "./fixes.ts";
+import {
+  dropPolicy,
+  funcSignature,
+  replacePolicy,
+  soundPolicies,
+  tenantPolicy,
+  type Membership,
+} from "./fixes.ts";
 import type { IdentityAnalyzer } from "./identity.ts";
 import type { SqlFile } from "./load.ts";
 import { locate } from "./locate.ts";
@@ -38,8 +45,19 @@ function tables(ctx: LintContext): LintFinding[] {
     const roles = grantsSummary(r);
     if (!roles) continue; // No API role can reach it.
     const path = ctx.paths.get(r.oid);
+    const existing = ctx.catalog.policies.filter((p) => p.table === r.oid);
     const fix = [`alter table ${quote(r)} enable row level security;`];
-    if (path) fix.push(tenantPolicy(path, ctx.membership, "ALL"));
+    if (existing.length > 0) {
+      fix.push(
+        `-- Its ${existing.length} existing ${existing.length === 1 ? "policy applies" : "policies apply"} again once RLS is on: ${existing.map((p) => `"${p.name}"`).join(", ")}.`,
+      );
+    } else if (path) {
+      fix.push(
+        "",
+        tenantPolicy(path, ctx.membership, "ALL"),
+        "-- Narrow insert, update and delete to the roles that may change data.",
+      );
+    }
     out.push({
       relation: r,
       covers: ["read", "write", "delete", "anon"],
@@ -58,7 +76,7 @@ function tables(ctx: LintContext): LintFinding[] {
           },
         ],
         repro: `select relname, relrowsecurity from pg_class where oid = '${quote(r)}'::regclass;`,
-        fix: fix.join("\n\n"),
+        fix: fix.join("\n"),
         location: locate(ctx.files, "rls-off", r.name) ?? locate(ctx.files, "table", r.name),
       }),
     });
@@ -84,7 +102,17 @@ function policies(ctx: LintContext): LintFinding[] {
       target: label,
       evidence: [{ label: "Policy", sent: policySql(p, table) }],
       repro: `select policyname, roles, cmd, qual, with_check from pg_policies\n where schemaname = '${table.schema}' and tablename = '${table.name}' and policyname = '${p.name.replace(/'/g, "''")}';`,
-      fix: `${dropPolicy(p, table)}\n\n${tenantPolicy(path, ctx.membership, p.cmd)}`,
+      fix:
+        replacePolicy(
+          [dropPolicy(p, table)],
+          soundPolicies(ctx.catalog, ctx.identity, table, p.cmd, [p.name]),
+          path,
+          ctx.membership,
+          p.cmd,
+        ) +
+        (allowsAll && p.roles.some((r) => r === "public" || r === "anon")
+          ? "\n-- If signed-out visitors need a few columns (a public listing), serve those from a view or\n-- function that selects only them."
+          : ""),
       location: locate(ctx.files, "policy", p.name, table.name),
     };
     const covers = coversFor(p);
@@ -187,7 +215,7 @@ function functions(ctx: LintContext): LintFinding[] {
             },
           ],
           repro: `select proconfig from pg_proc where oid = '${sig}'::regprocedure;`,
-          fix: `alter function ${sig} set search_path = '';\n-- then schema-qualify every table and function it uses (public.leases, auth.uid()).`,
+          fix: `alter function ${sig} set search_path = '';\n-- Then schema-qualify every table and function it uses (public.leases, auth.uid()).`,
           location,
         }),
       });
@@ -239,7 +267,7 @@ function buckets(ctx: LintContext): LintFinding[] {
           },
         ],
         repro: `select id, public from storage.buckets where id = '${b.id}';`,
-        fix: `update storage.buckets set public = false where id = '${b.id}';\n-- then serve files with signed URLs, and add storage.objects policies that check the tenant folder.`,
+        fix: `update storage.buckets set public = false where id = '${b.id}';\n-- Then serve files with signed URLs, and add storage.objects policies that check the tenant folder.`,
         location: locate(ctx.files, "bucket", b.id),
       }),
     }));
@@ -282,14 +310,15 @@ function isTrue(expr: string): boolean {
 }
 
 function grantsSummary(r: Relation): string | undefined {
-  const parts: string[] = [];
-  for (const role of ["anon", "authenticated"] as const) {
-    const p = r[role];
+  const describe = (p: Relation["anon"]) => {
     const privs = (["select", "insert", "update", "delete"] as const).filter((k) => p[k]);
-    if (privs.length === 4) parts.push(`${role} can read and write it`);
-    else if (privs.length > 0) parts.push(`${role} has ${privs.join(", ")}`);
-  }
-  return parts.length > 0 ? parts.join("; ") : undefined;
+    if (privs.length === 4) return "can read and write it";
+    return privs.length > 0 ? `can ${privs.join(", ")}` : undefined;
+  };
+  const anon = describe(r.anon);
+  const auth = describe(r.authenticated);
+  if (anon && anon === auth) return `anon and authenticated ${anon}`;
+  return [anon && `anon ${anon}`, auth && `authenticated ${auth}`].filter(Boolean).join("; ") || undefined;
 }
 
 export function describeOwner(path: TenantPath): string {

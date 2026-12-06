@@ -1,4 +1,5 @@
 import type { Catalog, Func, Policy, Relation } from "./catalog.ts";
+import type { IdentityAnalyzer } from "./identity.ts";
 import { ident, quote, type TenantPath } from "./tenancy.ts";
 
 /** A table that ties users to tenants: it has a tenant column and a foreign key to auth.users. */
@@ -95,4 +96,41 @@ export function dropPolicy(policy: Policy, table: Relation): string {
 
 export function funcSignature(f: Func): string {
   return `${ident(f.schema)}.${ident(f.name)}(${f.args})`;
+}
+
+/**
+ * Permissive policies on a table, other than `except`, that already tie rows to the caller for `cmd`.
+ * When there are some, the fix for a bad policy is to drop it, not to add another.
+ */
+export function soundPolicies(
+  catalog: Catalog,
+  identity: IdentityAnalyzer,
+  table: Relation,
+  cmd: Policy["cmd"],
+  except: string[],
+): Policy[] {
+  return catalog.policies.filter((p) => {
+    if (p.table !== table.oid || !p.permissive || except.includes(p.name)) return false;
+    if (!(p.cmd === cmd || p.cmd === "ALL")) return false;
+    const exprs = [p.qual, p.withCheck].filter((e): e is string => e !== null);
+    return exprs.length > 0 && exprs.every((e) => identity.expression(e) === "checks");
+  });
+}
+
+/** `drop policy`, then either a note on the policies that already cover it or a replacement. */
+export function replacePolicy(
+  drop: string[],
+  remaining: Policy[],
+  path: TenantPath,
+  membership: Membership | undefined,
+  cmd: Policy["cmd"],
+): string {
+  if (remaining.length > 0) {
+    const names = remaining.map((p) => `"${p.name}"`).join(" and ");
+    return [
+      ...drop,
+      `-- ${names} already ${remaining.length > 1 ? "cover" : "covers"} ${cmd.toLowerCase()} for the caller's own tenant.`,
+    ].join("\n");
+  }
+  return [...drop, "", tenantPolicy(path, membership, cmd)].join("\n");
 }

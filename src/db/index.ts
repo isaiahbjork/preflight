@@ -1,7 +1,7 @@
 import type { DbConfig } from "../config.ts";
 import { finding, type CoverageItem, type Evidence, type Finding, type ProbeResult } from "../findings.ts";
 import { qualified, readCatalog, type Catalog, type Relation } from "./catalog.ts";
-import { dropPolicy, findMembership, tenantPolicy } from "./fixes.ts";
+import { dropPolicy, findMembership, replacePolicy, soundPolicies } from "./fixes.ts";
 import { IdentityAnalyzer } from "./identity.ts";
 import { describeOwner, lint, type LintFinding } from "./lint.ts";
 import { loadDatabase } from "./load.ts";
@@ -60,7 +60,7 @@ export async function runDb(config: DbConfig, baseDir: string): Promise<ProbeRes
               names,
             )
           : [];
-      extra.push(probeFinding(leak, found, { files, membership, catalog }));
+      extra.push(probeFinding(leak, found, { files, membership, catalog, identity }));
     }
     const findings = [...lints.map((l) => l.finding), ...extra];
     const coverage = coverageOf(catalog.relations, config.schemas, paths, probes);
@@ -134,6 +134,7 @@ function suspectPolicies(catalog: Catalog, r: Relation, kind: Kind) {
 }
 
 interface ProbeContext {
+  identity: IdentityAnalyzer;
   files: Parameters<typeof locate>[0];
   membership: ReturnType<typeof findMembership>;
   catalog: Catalog;
@@ -190,10 +191,13 @@ function probeFinding(
     repro: first.sql,
     fix:
       r.kind === "table"
-        ? [
-            ...culpritPolicies.map((p) => dropPolicy(p, r)),
-            tenantPolicy(probe.path, ctx.membership, cmd),
-          ].join("\n\n")
+        ? replacePolicy(
+            culpritPolicies.map((p) => dropPolicy(p, r)),
+            culpritPolicies.length > 0 ? soundPolicies(ctx.catalog, ctx.identity, r, cmd, culpritNames) : [],
+            probe.path,
+            ctx.membership,
+            cmd,
+          )
         : `alter view ${qualified(r)} set (security_invoker = true);`,
     location:
       (culpritPolicies[0] && locate(ctx.files, "policy", culpritPolicies[0].name, r.name)) ??
