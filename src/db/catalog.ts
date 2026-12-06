@@ -5,6 +5,8 @@ export interface Relation {
   schema: string;
   name: string;
   kind: "table" | "view";
+  /** A materialized view: a stored snapshot, which security_invoker can't apply to. */
+  materialized?: boolean;
   rls: boolean;
   /** View option security_invoker=true. */
   securityInvoker: boolean;
@@ -138,6 +140,7 @@ export async function readCatalog(db: PGlite, schemas: string[]): Promise<Catalo
       schema: r.schema,
       name: r.name,
       kind: r.relkind === "v" || r.relkind === "m" ? "view" : "table",
+      ...(r.relkind === "m" ? { materialized: true } : {}),
       rls: r.rls,
       securityInvoker: (r.reloptions ?? []).some((o) => /^security_invoker=(true|on|1)$/i.test(o)),
       columns: r.columns,

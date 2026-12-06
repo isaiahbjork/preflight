@@ -17,3 +17,13 @@ insert into public.profiles values
 insert into public.notes (user_id, body) values
   ('a0000000-0000-4000-8000-00000000000a', 'Call the printer about proofs'),
   ('b0000000-0000-4000-8000-00000000000b', 'Draft the renewal email');
+insert into public.invoices (org_id, total) values
+  ('11111111-1111-4111-8111-111111111111', 1200),
+  ('22222222-2222-4222-8222-222222222222', 900);
+refresh materialized view public.org_totals;
+insert into public.messages (sender_id, recipient_id, body) values
+  ('a0000000-0000-4000-8000-00000000000a', 'b0000000-0000-4000-8000-00000000000b', 'Proofs attached'),
+  ('b0000000-0000-4000-8000-00000000000b', 'a0000000-0000-4000-8000-00000000000a', 'Thanks, approved');
+insert into public.labels (org_id, name) values
+  ('11111111-1111-4111-8111-111111111111', 'urgent'),
+  ('22222222-2222-4222-8222-222222222222', 'later');

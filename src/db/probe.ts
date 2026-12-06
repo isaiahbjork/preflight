@@ -16,8 +16,13 @@ export type ObservationKind =
 interface Statement {
   sql: string;
   params: unknown[];
-  /** How "it got through" is measured: rows counted, rows affected, or an insert that passed RLS. */
-  measure: "count" | "affected" | "inserted";
+  /**
+   * How "it got through" is measured: rows counted, rows affected, or rows that landed in the other
+   * tenant. "landed" re-counts the other side's rows as the superuser inside the same transaction, so a
+   * trigger that rewrites org_id, or a constraint that stops the write, doesn't count as a leak.
+   */
+  measure: "count" | "affected" | "landed";
+  landed?: { sql: string; params: unknown[]; before: number };
 }
 
 export interface Observation {
@@ -35,8 +40,10 @@ export interface Observation {
 export interface RelationProbe {
   path: TenantPath;
   observations: Observation[];
-  /** Why part of it wasn't probed. */
-  skipped?: string;
+  /** What actually ran, for the report's coverage: "read as anon", "read, update, delete as user A". */
+  ran: string[];
+  /** What couldn't run, and why. A table with gaps is never shown as fully checked. */
+  gaps: string[];
 }
 
 /** The value a user's rows carry on this path: their tenant, or their own id on a per-user table. */
@@ -59,11 +66,12 @@ export async function probeRelations(
   const out: RelationProbe[] = [];
   for (const path of paths) {
     const r = path.relation;
-    const probe: RelationProbe = { path, observations: [] };
+    const probe: RelationProbe = { path, observations: [], ran: [], gaps: [] };
     out.push(probe);
 
     const anonSql = `select count(*)::int as n from ${quote(r)}`;
     const anonRows = await asCaller(db, { role: "anon" }, async (tx) => count(tx, anonSql));
+    probe.ran.push("read as anon");
     if (anonRows !== undefined && anonRows > 0) {
       probe.observations.push({
         kind: "anon-read",
@@ -76,7 +84,7 @@ export async function probeRelations(
 
     const owner = { a: ownerValue(path, users.a), b: ownerValue(path, users.b) };
     if (owner.a === undefined || owner.b === undefined) {
-      probe.skipped = "db.users has no tenant for user A or B, so it was queried as anon only";
+      probe.gaps.push("db.users gives user A or B no tenant, so it was queried as anon only");
       continue;
     }
 
@@ -84,9 +92,14 @@ export async function probeRelations(
     if (!owners) {
       // Views and tables without a primary key: count rows whose tenant column isn't the caller's.
       if (path.hops.length > 0) {
-        probe.skipped = "no primary key, so rows can't be traced to a tenant through foreign keys";
+        probe.gaps.push(
+          "no primary key, so its rows can't be traced to a tenant and it wasn't queried as users",
+        );
         continue;
       }
+      probe.ran.push("read as users A, B");
+      if (r.kind === "table")
+        probe.gaps.push("no primary key, so updates, deletes and inserts weren't tried");
       for (const [me, other] of [
         ["a", "b"],
         ["b", "a"],
@@ -111,16 +124,36 @@ export async function probeRelations(
       continue;
     }
 
-    const rows = (await db.query<{ k: string; tenant: string }>(owners)).rows;
+    // A per-user row can name several users (messages: sender and recipient). It is one user's alone only
+    // when none of its user columns names the other.
+    const userColumns = path.user && path.hops.length === 0 ? r.userColumns : [];
+    const ownedBy =
+      userColumns.length > 1
+        ? `select ${keyExpr("t", r)} as k, concat_ws(',', ${userColumns.map((c) => `t.${ident(c)}::text`).join(", ")}) as tenant from ${quote(r)} t`
+        : owners;
+    const rows = (await db.query<{ k: string; tenant: string }>(ownedBy)).rows;
+    const owns = (row: { tenant: string }, who: string) => row.tenant.split(",").includes(who);
+    const onlyTheirs = `select count(*)::int as n from (${ownedBy}) o
+      where $1 = any(string_to_array(o.tenant, ',')) and not $2 = any(string_to_array(o.tenant, ','))`;
     const key = keyExpr("t", r);
     const where = `${key} = any($1::text[])`;
     for (const [me, other] of [
       ["a", "b"],
       ["b", "a"],
     ] as const) {
-      const theirKeys = rows.filter((row) => row.tenant === owner[other]).map((row) => row.k);
-      const myKeys = rows.filter((row) => row.tenant === owner[me]).map((row) => row.k);
-      if (theirKeys.length === 0) continue;
+      const ME = me.toUpperCase();
+      const theirKeys = rows
+        .filter((row) => owns(row, owner[other]!) && !owns(row, owner[me]!))
+        .map((row) => row.k);
+      const myKeys = rows
+        .filter((row) => owns(row, owner[me]!) && !owns(row, owner[other]!))
+        .map((row) => row.k);
+      if (theirKeys.length === 0) {
+        probe.gaps.push(
+          `the seed gives user ${other.toUpperCase()} no rows here, so user ${ME} had nothing of theirs to reach`,
+        );
+        continue;
+      }
       const exampleWhere = `${r.primaryKey.map((c) => ident(c)).join(", ")} = '${theirKeys[0]}'`;
       type Hit = { rows: number; statement: Statement } | undefined;
       const as = async (statement: Statement, fn: (tx: Transaction) => Promise<number | undefined>) => {
@@ -159,15 +192,28 @@ export async function probeRelations(
         `delete from ${quote(r)} where ${exampleWhere};`,
       );
 
+      const verbs = ["read", "update", "delete"];
+
       // The tenant table itself (orgs) has no tenant to move into: a new org is a sign-up, not a leak.
-      if (path.root || r.kind !== "table") continue;
+      if (path.root || r.kind !== "table") {
+        probe.ran.push(`${verbs.join(", ")} as user ${ME}`);
+        continue;
+      }
+      const landedCheck = {
+        sql: onlyTheirs,
+        params: [owner[other], owner[me]],
+        before: (await db.query<{ n: number }>(onlyTheirs, [owner[other], owner[me]])).rows[0]?.n ?? 0,
+      };
       const theirRow = (
         await db.query<{ j: Record<string, unknown> }>(
           `select row_to_json(t) as j from ${quote(r)} t where ${key} = $1`,
           [theirKeys[0]],
         )
       ).rows[0]?.j;
-      if (!theirRow) continue;
+      if (!theirRow) {
+        probe.ran.push(`${verbs.join(", ")} as user ${ME}`);
+        continue;
+      }
       // The column that ties a row to its owner: the tenant or user column, or the first foreign key on the way.
       const link = path.hops[0]?.column ?? path.column;
 
@@ -180,26 +226,37 @@ export async function probeRelations(
         sql: `insert into ${quote(r)} (${list}) select ${list} from json_populate_record(null::${quote(r)}, $1::json)`,
         params: [JSON.stringify(copy)],
       };
+      const insertStmt: Statement = { ...insert, measure: "landed", landed: landedCheck };
+      verbs.push("insert");
       observe(
         "cross-tenant-insert",
-        await as({ ...insert, measure: "inserted" }, (tx) => inserted(tx, insert.sql, insert.params)),
+        await as(insertStmt, (tx) => landed(tx, insertStmt)),
         1,
         `insert into ${quote(r)} (${list})\n  select ${list} from json_populate_record(null::${quote(r)}, '${JSON.stringify(copy).replace(/'/g, "''")}');`,
       );
 
       // Move: one of my own rows, updated so that it points at their tenant.
-      if (myKeys.length === 0) continue;
+      if (myKeys.length === 0) {
+        probe.gaps.push(
+          `the seed gives user ${ME} no rows here, so moving one to the other side wasn't tried`,
+        );
+        probe.ran.push(`${verbs.join(", ")} as user ${ME}`);
+        continue;
+      }
       const move = {
         sql: `update ${quote(r)} t set ${ident(link)} = $2 where ${where}`,
         params: [myKeys.slice(0, 1), theirRow[link]],
       };
       const mine = `${r.primaryKey.map((c) => ident(c)).join(", ")} = '${myKeys[0]}'`;
+      const moveStmt: Statement = { ...move, measure: "landed", landed: landedCheck };
+      verbs.push("move");
       observe(
         "cross-tenant-move",
-        await as({ ...move, measure: "affected" }, (tx) => affected(tx, move.sql, move.params)),
+        await as(moveStmt, (tx) => landed(tx, moveStmt)),
         1,
         `update ${quote(r)} set ${ident(link)} = '${String(theirRow[link])}' where ${mine};`,
       );
+      probe.ran.push(`${verbs.join(", ")} as user ${ME}`);
     }
   }
   return out;
@@ -279,14 +336,20 @@ async function affected(tx: Transaction, sql: string, params: unknown[]): Promis
 }
 
 /**
- * 1 when an insert got past row-level security. Postgres checks a policy's WITH CHECK before constraints,
- * so a constraint error (the copied primary key already exists) still means the policy let it through.
+ * 1 when the write put a row on the other side: run as the caller, then counted again as the superuser
+ * inside the same transaction. A trigger that sets the tenant from the session, or any error, gives 0.
  */
-async function inserted(tx: Transaction, sql: string, params: unknown[]): Promise<number> {
+async function landed(tx: Transaction, statement: Statement): Promise<number> {
+  const check = statement.landed!;
   return savepoint(
     tx,
-    async () => (((await tx.query(sql, params)).affectedRows ?? 0) > 0 ? 1 : 0),
-    (code) => (code?.startsWith("23") ? 1 : 0),
+    async () => {
+      await tx.query(statement.sql, statement.params);
+      await tx.exec("reset role");
+      const after = (await tx.query<{ n: number }>(check.sql, check.params)).rows[0]?.n ?? 0;
+      return after > check.before ? 1 : 0;
+    },
+    () => 0,
   );
 }
 
@@ -331,8 +394,8 @@ export async function culprits(
       reached =
         measure === "count"
           ? ((await count(tx, sql, params)) ?? 0)
-          : measure === "inserted"
-            ? await inserted(tx, sql, params)
+          : measure === "landed"
+            ? await landed(tx, obs.statement)
             : await affected(tx, sql, params);
       await tx.rollback();
     });

@@ -68,6 +68,7 @@ export async function runDb(config: DbConfig, baseDir: string): Promise<ProbeRes
         : [];
       extra.push(probeFinding(leak, found, { files, membership, catalog, identity }));
     }
+    downgradeContained(lints, probes);
     const findings = [...lints.map((l) => l.finding), ...extra];
     const coverage = coverageOf(catalog.relations, config.schemas, paths, probes);
     return {
@@ -226,7 +227,9 @@ function probeFinding(
             ctx.membership,
             cmd,
           )
-        : `alter view ${qualified(r)} set (security_invoker = true);`,
+        : r.materialized
+          ? `revoke select on ${qualified(r)} from anon, authenticated;`
+          : `alter view ${qualified(r)} set (security_invoker = true);`,
     location:
       (culpritPolicies[0] && locate(ctx.files, "policy", culpritPolicies[0].name, r.name)) ??
       locate(ctx.files, r.kind === "view" ? "view" : "table", r.name),
@@ -299,22 +302,46 @@ function coverageOf(
       // Policies are judged only on tables whose rows have an owner; elsewhere `using (true)` can be right.
       const checks = [r.kind === "view" ? "security_invoker" : "row-level security"];
       if (path) checks.push(path.user ? "policies (per-user rows)" : "policies");
-      if (probe && !probe.skipped)
-        checks.push(
-          r.kind === "view"
-            ? "read as users A, B and anon"
-            : "read, update, delete, insert, move as users A, B; read as anon",
-        );
-      return {
-        target: qualified(r),
-        checks,
-        ...(path
-          ? {}
-          : {
-              skipped:
-                "no tenant or user column, or foreign-key path to one: policies not judged, not queried as users",
-            }),
-        ...(probe?.skipped ? { skipped: probe.skipped } : {}),
-      };
+      // Only what actually ran is listed; anything that couldn't run is named with its reason.
+      if (probe) checks.push(...mergeDirections(probe.ran));
+      const skipped = !path
+        ? "no tenant or user column, or foreign-key path to one: policies not judged, not queried as users"
+        : probe?.gaps.length
+          ? [...new Set(probe.gaps)].join("; ")
+          : undefined;
+      return { target: qualified(r), checks, ...(skipped ? { skipped } : {}) };
     });
+}
+
+/** "read, update as user A" and "read, update as user B" read as one line: "read, update as users A, B". */
+function mergeDirections(ran: string[]): string[] {
+  const a = ran.find((x) => x.endsWith(" as user A"));
+  const b = ran.find((x) => x.endsWith(" as user B"));
+  if (a && b && a.slice(0, -1) === b.slice(0, -1)) {
+    return ran.filter((x) => x !== a && x !== b).concat(`${a.slice(0, -" as user A".length)} as users A, B`);
+  }
+  return ran;
+}
+
+/**
+ * A weak WITH CHECK is a real mistake in the policy, but sometimes something else already stops it: a
+ * trigger that sets org_id from the session, or a SELECT policy that the new row must also pass. When
+ * both users tried the write and every row stayed on their own side, the finding stays, marked low, with
+ * that evidence, so the fix is still offered without crying wolf.
+ */
+function downgradeContained(lints: LintFinding[], probes: RelationProbe[]): void {
+  for (const l of lints) {
+    if (!l.relation || l.covers.length === 0) continue;
+    if (!l.covers.every((c) => c === "insert" || c === "move")) continue;
+    const probe = probes.find((p) => p.path.relation.oid === l.relation!.oid);
+    if (!probe) continue;
+    const tried = (verb: string) =>
+      ["A", "B"].every((u) => probe.ran.some((x) => x.endsWith(`as user ${u}`) && x.includes(verb)));
+    if (!l.covers.every(tried)) continue;
+    if (probe.observations.some((o) => l.covers.includes(KIND_OF[o.kind]))) continue;
+    l.finding.severity = "low";
+    l.finding.evidence.push({
+      label: `As users A and B: every row written toward the other ${probe.path.user ? "user" : "tenant"} stayed on the caller's own side (rolled back). Something besides this policy, such as a trigger or another policy the new row must pass, stops it today; the policy alone would not.`,
+    });
+  }
 }

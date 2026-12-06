@@ -19,13 +19,27 @@ describe("preflight db on Team Notes (per-user tables, insert and update checks)
     result = await runDb(c.config.db!, c.dir);
   });
 
-  it("finds the four planted policies and nothing else", () => {
-    expect(result.findings.map((f) => `${f.rule} ${f.target}`).sort()).toEqual([
-      "db/cross-tenant-write public.projects (insert)",
-      'db/policy-allows-all public.profiles policy "profiles are public"',
-      'db/policy-no-tenant public.notes policy "signed in read notes"',
-      'db/policy-no-tenant public.projects policy "update projects"',
+  it("finds the planted policies, and nothing on the ones that are right", () => {
+    expect(result.findings.map((f) => `${f.severity} ${f.rule} ${f.target}`).sort()).toEqual([
+      "critical db/cross-tenant-write public.projects (insert)",
+      'critical db/policy-allows-all public.profiles policy "profiles are public"',
+      'critical db/policy-no-tenant public.notes policy "signed in read notes"',
+      'critical db/policy-user-metadata public.invoices policy "invoices by claimed org"',
+      "high db/view-bypasses-rls public.org_totals",
+      'low db/policy-no-tenant public.labels policy "insert labels"',
+      'low db/policy-no-tenant public.projects policy "update projects"',
     ]);
+  });
+
+  it("doesn't report a row that names both users, or an insert a trigger files under the caller", () => {
+    expect(result.findings.some((f) => f.target.startsWith("public.messages"))).toBe(false);
+    const labels = result.findings.find((f) => f.target.startsWith("public.labels"))!;
+    expect(labels.evidence.at(-1)?.label).toMatch(/stayed on the caller's own side/);
+  });
+
+  it("offers a fix for a materialized view that can actually be applied", () => {
+    const totals = result.findings.find((f) => f.target === "public.org_totals")!;
+    expect(totals.fix).toMatch(/^revoke select on public\.org_totals from anon, authenticated;/);
   });
 
   it("treats a foreign key to auth.users as the row's owner", () => {

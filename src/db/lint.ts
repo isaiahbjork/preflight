@@ -148,6 +148,17 @@ function policies(ctx: LintContext): LintFinding[] {
           detail: `Its condition is \`true\`, so it passes rows of every tenant. Permissive policies are OR'ed together, so this one opens the table whatever the others say.`,
         }),
       });
+    } else if (exprs.some((e) => /user_metadata/i.test(e))) {
+      out.push({
+        relation: table,
+        covers: coversFor(p, judged),
+        finding: finding({
+          ...base,
+          rule: "db/policy-user-metadata",
+          title: `Policy "${p.name}" reads user_metadata, which users can change themselves (${where})`,
+          detail: `${shown(judged.filter((j) => /user_metadata/i.test(j.e)))} reads the JWT's user_metadata. Users write that through supabase.auth.updateUser, so they can name any ${owner} or role they like. Keep tenant and role in app_metadata (only the service role can set it) or in a membership table.`,
+        }),
+      });
     } else if (blind.length > 0) {
       out.push({
         relation: table,
@@ -192,11 +203,13 @@ function views(ctx: LintContext): LintFinding[] {
       covers: ["read", "anon"],
       finding: finding({
         rule: "db/view-bypasses-rls",
-        title: `View ${qualified(v)} reads ${protectedTables.map((t) => t.name).join(", ")} with its owner's rights`,
+        title: `${v.materialized ? "Materialized view" : "View"} ${qualified(v)} reads ${protectedTables.map((t) => t.name).join(", ")} with its owner's rights`,
         target: qualified(v),
-        detail: `The view has no security_invoker option, so it runs as its owner, who isn't subject to the row-level security on ${protectedTables
-          .map(qualified)
-          .join(", ")}. Every API role with select on the view sees every tenant's rows through it.`,
+        detail: v.materialized
+          ? `A materialized view stores the rows its owner could read from ${protectedTables.map(qualified).join(", ")}; row-level security never applies to it. Every API role with select on it sees every tenant's rows.`
+          : `The view has no security_invoker option, so it runs as its owner, who isn't subject to the row-level security on ${protectedTables
+              .map(qualified)
+              .join(", ")}. Every API role with select on the view sees every tenant's rows through it.`,
         evidence: [
           {
             label: "View options",
@@ -205,7 +218,9 @@ function views(ctx: LintContext): LintFinding[] {
           },
         ],
         repro: `select reloptions from pg_class where oid = '${quote(v)}'::regclass;`,
-        fix: `alter view ${quote(v)} set (security_invoker = true);`,
+        fix: v.materialized
+          ? `revoke select on ${quote(v)} from anon, authenticated;\n-- A materialized view can't apply the caller's row-level security. Serve it through a security\n-- invoker view or function that filters by the caller's tenant, or keep it out of the exposed schemas.`
+          : `alter view ${quote(v)} set (security_invoker = true);`,
         location: locate(ctx.files, "view", v.name),
       }),
     });

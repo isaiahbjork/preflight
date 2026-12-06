@@ -23,6 +23,11 @@ export const RULES = {
     severity: "critical",
     why: "A policy of `true` lets every role it names see or change every row, whichever tenant it belongs to.",
   },
+  "db/policy-user-metadata": {
+    title: "Policy trusts user_metadata, which users set themselves",
+    severity: "critical",
+    why: "Any signed-in user can rewrite their own user_metadata (supabase.auth.updateUser), so a tenant or role read from it is whatever the user says. Supabase's own advisor flags this.",
+  },
   "db/policy-no-identity": {
     title: "Policy never checks who is asking",
     severity: "critical",
