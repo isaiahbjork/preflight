@@ -437,6 +437,7 @@ class Run {
       findings: [...this.findings.values()],
       coverage: [...this.coverage.values()],
       notes: this.notes,
+      callers: ["two tenants", ...(this.viewer ? ["a read-only member"] : []), "a signed-out caller"],
       stats: {
         requests: this.opts.guard.requestsSent,
         "canary records": records.length,

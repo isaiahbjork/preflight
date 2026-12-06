@@ -105,8 +105,15 @@ function lede(report: RunReport, open: number, accepted: number): string {
         `rebuilt the database from ${statLabel("migration files", r.stats.migrations ?? 0)} and checked ${statLabel("tables", r.stats.tables ?? 0)}, ${statLabel("views", r.stats.views ?? 0)}, ${statLabel("policies", r.stats.policies ?? 0)} and ${statLabel("functions", r.stats.functions ?? 0)}`,
       );
     } else {
+      const callers = r.callers ?? ["two tenants", "a signed-out caller"];
+      const made = r.stats["canary records"] ?? 0;
+      const cleaned = r.stats["canaries cleaned up"] ?? 0;
+      const after =
+        cleaned === made
+          ? "it created and then deleted"
+          : `it created (${cleaned} deleted again; the notes list the rest)`;
       parts.push(
-        `sent ${statLabel("requests", r.stats.requests ?? 0)} to the API as two tenants, a read-only member and a signed-out caller, around ${statLabel("canary records", r.stats["canary records"] ?? 0)} it created and then deleted`,
+        `sent ${statLabel("requests", r.stats.requests ?? 0)} to the API as ${list(callers)}, around ${statLabel("canary records", made)} ${after}`,
       );
     }
   }
@@ -115,6 +122,12 @@ function lede(report: RunReport, open: number, accepted: number): string {
       ? "No open findings."
       : `${open} open finding${open === 1 ? "" : "s"}${accepted ? `, ${accepted} accepted` : ""}.`;
   return `${head} preflight ${parts.join("; it ")}.`;
+}
+
+function list(items: string[]): string {
+  return items.length <= 1
+    ? (items[0] ?? "")
+    : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
 }
 
 function scorecardHtml(card: Scorecard): string {
@@ -157,6 +170,8 @@ function scorecardHtml(card: Scorecard): string {
 
 function findingHtml(f: Finding): string {
   const where = f.location ? `${f.location.file}:${f.location.line}` : "";
+  // When one piece of evidence is the reproduction (the SQL run as a test user), mark it rather than repeat it.
+  const reproAt = f.evidence.findIndex((e) => e.sent === f.repro);
   return `
     <details class="finding ${f.accepted ? "is-accepted" : ""}" id="f-${f.id}">
       <summary>
@@ -170,13 +185,14 @@ function findingHtml(f: Finding): string {
         ${where ? `<p class="where">Defined at <span class="mono">${esc(where)}</span></p>` : ""}
         <h4>Evidence</h4>
         <ol class="evidence">${f.evidence
-          .map(
-            (e) =>
-              `<li><div class="label">${inline(e.label)}</div>${e.sent ? pre(e.sent, "sent") : ""}${e.received ? pre(e.received, "received") : ""}</li>`,
-          )
+          .map((e, i) => {
+            const isRepro = i === reproAt;
+            return `<li><div class="label">${inline(e.label)}${isRepro ? ` <span class="tag">reproduces it</span>` : ""}</div>${
+              e.sent ? pre(e.sent, "sent", isRepro) : ""
+            }${e.received ? pre(e.received, "received") : ""}</li>`;
+          })
           .join("")}</ol>
-        <h4>Reproduce</h4>
-        ${pre(f.repro, "repro", true)}
+        ${reproAt < 0 ? `<h4>Reproduce</h4>${pre(f.repro, "repro", true)}` : ""}
         <h4>Fix</h4>
         ${pre(f.fix, "fix", true)}
         <p class="why">${esc(RULES[f.rule].title)}: ${inline(RULES[f.rule].why)}</p>
@@ -214,7 +230,7 @@ function inline(s: string): string {
   return esc(s).replace(/`([^`]+)`/g, "<code>$1</code>");
 }
 
-function fontFaces(): string {
+export function fontFaces(): string {
   const font = (file: string) =>
     readFileSync(fileURLToPath(new URL(`../../assets/fonts/${file}`, import.meta.url))).toString("base64");
   const face = (family: string, file: string, weight: number) =>
@@ -248,7 +264,8 @@ document.querySelectorAll("[data-toggle]").forEach(function (b) {
 if (location.hash) { var t = document.querySelector(location.hash); if (t && t.tagName === "DETAILS") t.open = true; }
 `;
 
-const CSS = `
+/** The report stylesheet; the Pages landing page reuses its tokens. */
+export const CSS = `
 :root{
   --bg:#111111;--panel:#0d0d0d;--raised:#151515;--hover:#181818;
   --text:#ededed;--text-2:rgba(237,237,237,.72);--text-3:rgba(237,237,237,.52);--text-4:rgba(237,237,237,.3);
@@ -313,6 +330,7 @@ button:hover{color:var(--text);border-color:var(--text-4)}
 .evidence{list-style:none;padding:0;margin:0;counter-reset:ev}
 .evidence li{margin:0 0 12px;counter-increment:ev}
 .evidence .label{font-size:13.5px;color:var(--text);margin-bottom:6px}
+.evidence .tag{font:12px var(--mono);color:var(--text-3);margin-left:6px}
 .evidence .label::before{content:counter(ev);font:12px var(--mono);color:var(--text-4);margin-right:9px}
 .pre{position:relative;margin:0 0 6px}
 .pre pre{margin:0;background:#0a0a0a;border:1px solid var(--line-soft);border-radius:7px;padding:11px 13px;font:12.5px/1.6 var(--mono);color:var(--text-2);overflow-x:auto;white-space:pre}
@@ -329,7 +347,7 @@ td.small{font-size:12px;color:var(--text-3)}
 .score .ok{color:var(--ok);text-decoration-color:rgba(74,222,128,.35)}
 .score .miss{color:var(--critical)}
 .score .untested{color:var(--text-3);white-space:nowrap}
-.score .why-not{color:var(--text-4);font-size:12px;margin-top:2px;max-width:30ch}
+.score .why-not{color:var(--text-4);font-size:12px;margin-top:2px;min-width:24ch;max-width:34ch}
 .coverage td:first-child{width:30%;white-space:normal;overflow-wrap:anywhere}
 .skipped{color:var(--medium);font-size:12.5px;margin-top:3px}
 .notes{color:var(--text-2);font-size:13.5px;padding-left:18px;margin:0}

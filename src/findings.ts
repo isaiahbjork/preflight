@@ -70,6 +70,8 @@ export interface ProbeResult {
   /** Plain-language notes: leftovers, assumptions, anything a reader should know. */
   notes: string[];
   stats: Record<string, number>;
+  /** API runs: who the probe acted as ("two tenants", "a read-only member", "a signed-out caller"). */
+  callers?: string[];
 }
 
 export interface RunReport {
