@@ -18,7 +18,7 @@ export class Guard {
   private readonly allowed: Set<string>;
   private readonly interval: number;
   private chain: Promise<unknown> = Promise.resolve();
-  private last = 0;
+  private last = Number.NEGATIVE_INFINITY;
   private sent = 0;
   private readonly canaries = new Set<string>();
 
