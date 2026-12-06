@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { PGlite, type Extension } from "@electric-sql/pglite";
+import { PGlite, types, type Extension } from "@electric-sql/pglite";
 
 /** Extensions PGlite ships, by the name a migration uses in `create extension`. */
 const AVAILABLE: Record<string, () => Promise<Record<string, Extension>>> = {
@@ -103,7 +103,8 @@ export async function loadDatabase(opts: {
     if (load) Object.assign(extensions, await load());
   }
 
-  const db = await PGlite.create({ extensions });
+  // Dates come back as written (2026-12-06), not as JavaScript timestamps.
+  const db = await PGlite.create({ extensions, parsers: { [types.DATE]: (v: string) => v } });
   await db.exec(`create schema extensions; set search_path = "$user", public, extensions;`);
   for (const name of DEFAULT_EXTENSIONS)
     await db.exec(`create extension if not exists "${name}" with schema extensions;`);
